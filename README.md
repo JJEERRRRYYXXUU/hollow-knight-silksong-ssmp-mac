@@ -8,10 +8,10 @@ Use an **Apple Silicon Mac** to join a **Windows host running stock Jade v0.7.1*
 
 | Click to download | What to do with it |
 | --- | --- |
-| **[Download for Apple Silicon](https://github.com/JJEERRRRYYXXUU/jade-ssmp-mac/releases/download/v0.7.1-rc2/JadeCoop-Mac-v0.7.1-rc2.zip)** | `JadeCoop-Mac-v0.7.1-rc2.zip` is the Mac mod, already patched. **Unzip it after step 2.** |
+| **[Download for Apple Silicon](https://github.com/JJEERRRRYYXXUU/hollow-knight-silksong-ssmp-mac/releases/download/v0.7.1-rc2/JadeCoop-Mac-v0.7.1-rc2.zip)** | `JadeCoop-Mac-v0.7.1-rc2.zip` is the Mac mod, already patched. **Unzip it after step 2.** |
 | **[Download BepInEx for macOS](https://github.com/BepInEx/BepInEx/releases/download/v5.4.23.6/BepInEx_macos_universal_5.4.23.6.zip)** | `BepInEx_macos_universal_5.4.23.6.zip` is the mod loader. It starts Jade with Silksong. **Leave it zipped.** |
 
-**[Start the one-time setup](#one-time-setup)** · [Download release checksums](https://github.com/JJEERRRRYYXXUU/jade-ssmp-mac/releases/download/v0.7.1-rc2/SHA256SUMS) · [Windows host instructions](#windows-host)
+**[Start the one-time setup](#one-time-setup)** · [Download release checksums](https://github.com/JJEERRRRYYXXUU/hollow-knight-silksong-ssmp-mac/releases/download/v0.7.1-rc2/SHA256SUMS) · [Windows host instructions](#windows-host)
 
 Skip GitHub’s **Source code (zip)** and the separate **Source** ZIP. They’re for developers and won’t install the mod.
 
@@ -30,7 +30,7 @@ These steps are for the **Mac guest**. You need [Python 3.11 or newer for Mac](h
 
 ### 2. Check the Mac ZIP
 
-Press **⌘ Space**, type **Terminal** and press Return. Paste this whole line and press Return. It checks the ZIP against the [published checksum](https://github.com/JJEERRRRYYXXUU/jade-ssmp-mac/releases/download/v0.7.1-rc2/SHA256SUMS).
+Press **⌘ Space**, type **Terminal** and press Return. Paste this whole line and press Return. It checks the ZIP against the [published checksum](https://github.com/JJEERRRRYYXXUU/hollow-knight-silksong-ssmp-mac/releases/download/v0.7.1-rc2/SHA256SUMS).
 
 ```sh
 cd "$HOME/Downloads" && echo "ad63a9d8dfdb4d32f26609ec129d2ab39218b71a25b2cbe5f79dee89e6f5fdda  JadeCoop-Mac-v0.7.1-rc2.zip" | shasum -a 256 -c -
@@ -148,7 +148,7 @@ RC2 also passed 28 offline checks. Its revised Steam history check accepts a com
 
 ## Source and build details
 
-**For developers only.** [Download the matching source ZIP](https://github.com/JJEERRRRYYXXUU/jade-ssmp-mac/releases/download/v0.7.1-rc2/JadeCoop-Mac-v0.7.1-rc2-Source.zip) or read the [build and verification guide](SOURCE-STATUS.md). For the packaged files, use the [release checksums](https://github.com/JJEERRRRYYXXUU/jade-ssmp-mac/releases/download/v0.7.1-rc2/SHA256SUMS). The repository’s own `SHA256SUMS` describes the original tagged source files. This player guide has changed since the tag.
+**For developers only.** [Download the matching source ZIP](https://github.com/JJEERRRRYYXXUU/hollow-knight-silksong-ssmp-mac/releases/download/v0.7.1-rc2/JadeCoop-Mac-v0.7.1-rc2-Source.zip) or read the [build and verification guide](SOURCE-STATUS.md). For the packaged files, use the [release checksums](https://github.com/JJEERRRRYYXXUU/hollow-knight-silksong-ssmp-mac/releases/download/v0.7.1-rc2/SHA256SUMS). The repository’s own `SHA256SUMS` describes the original tagged source files. This player guide has changed since the tag.
 
 The Mac plugin skips one Windows recovery call at startup. Combat, shared-save behavior, version checks and the network protocol are unchanged. The background helper stages a temporary game copy and a separate co-op profile on each run.
 
