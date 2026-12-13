@@ -1,0 +1,183 @@
+using System;
+using System.Text;
+using UnityEngine;
+using Logger = SSMP.Logging.Logger;
+
+namespace SSMP.Game.Client.Save;
+
+/// <summary>
+/// Writes down every hurt of the local player: what hit them, whether it could be seen, and where. A player was hit by
+/// what looked like thin air coming down from a ledge (USER 10-10, "朋友被空气打到"), and nothing in either log could
+/// say what reached them, because only deaths were written down.
+/// </summary>
+internal partial class CoopSave {
+    /// <summary>
+    /// The most hurts that are written down in one minute, so that something hurting the player over and over cannot
+    /// fill the log.
+    /// </summary>
+    private const int HurtLinesPerMinute = 30;
+
+    /// <summary>
+    /// When the current minute of written-down hurts began, in unscaled seconds.
+    /// </summary>
+    private static float _hurtMinuteStart;
+
+    /// <summary>
+    /// How many hurts were written down in the current minute.
+    /// </summary>
+    private static int _hurtLinesThisMinute;
+
+    /// <summary>
+    /// Raised as an attack of a creature, or an explosion, takes health from the local player: the kinds of harm that
+    /// the game does not answer by putting the player back at a safe place (see IsTheRoomsHarm). It keeps the fight of
+    /// the outline of the player's own hero going (Game.Client.FightOutline).
+    /// </summary>
+    internal static event Action? HurtByCreature;
+
+    /// <summary>
+    /// Writes down a hurt of the local player that took health, once the game is done with it.
+    /// </summary>
+    /// <param name="hero">The hero controller.</param>
+    /// <param name="source">What hit the player, as the game was given it.</param>
+    /// <param name="damageAmount">The damage the game was asked to deal.</param>
+    /// <param name="hazardType">The kind of harm.</param>
+    /// <param name="flags">What else the damage was marked with.</param>
+    /// <param name="healthBefore">The health of the player before the hurt.</param>
+    /// <param name="sourceText">What hit the player as it was when the game told it of the hurt (see
+    /// <see cref="DescribeHurtSource"/>), or null to describe it as it is now.</param>
+    private static void NoteHurt(
+        HeroController hero,
+        GameObject? source,
+        int damageAmount,
+        GlobalEnums.HazardType hazardType,
+        GlobalEnums.DamagePropertyFlags flags,
+        int healthBefore,
+        string? sourceText
+    ) {
+        var playerData = PlayerData.instance;
+        if (playerData == null) {
+            return;
+        }
+
+        // A hit that took nothing - the player was safe from it for the moment - is not a hurt
+        var healthAfter = playerData.health;
+        if (healthAfter >= healthBefore) {
+            return;
+        }
+
+        if (hazardType is GlobalEnums.HazardType.NON_HAZARD or GlobalEnums.HazardType.ENEMY or
+            GlobalEnums.HazardType.EXPLOSION) {
+            HurtByCreature?.Invoke();
+        }
+
+        var now = Time.unscaledTime;
+        if (now - _hurtMinuteStart >= 60f) {
+            _hurtMinuteStart = now;
+            _hurtLinesThisMinute = 0;
+        }
+
+        if (_hurtLinesThisMinute++ >= HurtLinesPerMinute) {
+            return;
+        }
+
+        var line = new StringBuilder();
+        line.Append($"[Hurts] {healthBefore} -> {healthAfter}/{playerData.maxHealth} from {damageAmount} damage");
+        line.Append($" ({hazardType}{(((int) flags & 2) != 0 ? ", not lethal" : "")})");
+        line.Append(sourceText ?? DescribeHurtSource(hero, source));
+
+        var heroPosition = hero.transform.position;
+        line.Append($"; the player at ({heroPosition.x:0.00}, {heroPosition.y:0.00})");
+        Logger.Info(line.ToString());
+    }
+
+    /// <summary>
+    /// What hits the local player, for <see cref="NoteHurt"/>: what it is and belongs to, how much of it is drawn,
+    /// where it is and which way it goes.
+    /// </summary>
+    /// <param name="hero">The hero controller.</param>
+    /// <param name="source">What hits the player, as the game was given it.</param>
+    private static string DescribeHurtSource(HeroController hero, GameObject? source) {
+        if (source == null) {
+            return ", with nothing named as its source";
+        }
+
+        try {
+            var line = new StringBuilder();
+            var heroPosition = hero.transform.position;
+            var sourcePosition = source.transform.position;
+            line.Append($" by '{PathOf(source.transform)}'");
+            line.Append(source.activeInHierarchy ? "" : " (switched off)");
+            line.Append($", {DescribeDrawn(source)} on it");
+
+            // The creature it belongs to: the nearest object above it that can be hurt itself
+            var creature = source.GetComponentInParent<HealthManager>(true);
+            if (creature != null && creature.gameObject != source) {
+                line.Append($", part of '{creature.name}' ({DescribeDrawn(creature.gameObject)})");
+            }
+
+            line.Append(
+                ThrownThings.IsThrown(source)
+                    ? ", which a creature threw and every game has"
+                    : ", which is this game's own"
+            );
+            line.Append(
+                $", {Vector2.Distance(sourcePosition, heroPosition):0.0} away at " +
+                $"({sourcePosition.x:0.00}, {sourcePosition.y:0.00})"
+            );
+
+            // Which way it faces and goes, and which side of it the player is on: a creature that charged a player
+            // back first (USER 10-10, "飞天怪用屁股撞") shows here as one going towards the player while its x scale
+            // says it faces the other way
+            var body = creature != null ? creature.gameObject : source;
+            line.Append($", {DescribeFacing(body, heroPosition)}");
+            return line.ToString();
+        } catch (Exception e) {
+            return $", by something that could not be described: {e.Message}";
+        }
+    }
+
+    /// <summary>
+    /// Which way a creature faces (the sign of its x scale) and goes, and which side of it the player is on.
+    /// </summary>
+    /// <param name="body">The creature.</param>
+    /// <param name="heroPosition">Where the player is.</param>
+    private static string DescribeFacing(GameObject body, Vector3 heroPosition) {
+        var transform = body.transform;
+        var text = new StringBuilder($"x scale {(transform.lossyScale.x >= 0f ? "+" : "-")}");
+        if (body.TryGetComponent<Rigidbody2D>(out var rigidbody)) {
+            var going = rigidbody.linearVelocity;
+            text.Append($" going ({going.x:0.0}, {going.y:0.0})");
+        }
+
+        text.Append($", the player on its {(heroPosition.x >= transform.position.x ? "right" : "left")}");
+        return text.ToString();
+    }
+
+    /// <summary>
+    /// How much of an object is drawn: of the sprites and meshes switched on under it, how many the camera draws.
+    /// </summary>
+    private static string DescribeDrawn(GameObject root) {
+        var drawn = 0;
+        var shown = 0;
+        foreach (var renderer in root.GetComponentsInChildren<Renderer>()) {
+            if (renderer is ParticleSystemRenderer || !renderer.enabled) {
+                continue;
+            }
+
+            shown++;
+            if (renderer.isVisible && !IsSeeThrough(renderer)) {
+                drawn++;
+            }
+        }
+
+        return shown == 0 ? "nothing to draw" : $"{drawn} of {shown} drawn";
+    }
+
+    /// <summary>
+    /// Whether a sprite is drawn fully see-through.
+    /// </summary>
+    private static bool IsSeeThrough(Renderer renderer) {
+        return renderer.TryGetComponent<tk2dBaseSprite>(out var sprite) ? sprite.color.a <= 0.01f
+            : renderer is SpriteRenderer spriteRenderer && spriteRenderer.color.a <= 0.01f;
+    }
+}

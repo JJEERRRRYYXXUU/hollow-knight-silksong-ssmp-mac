@@ -1,0 +1,526 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using SSMP.Game;
+using SSMP.Game.Settings;
+using SSMP.Internals;
+using SSMP.Math;
+using SSMP.Networking.Packet;
+using SSMP.Networking.Packet.Data;
+using SSMP.Networking.Packet.Update;
+
+namespace SSMP.Networking.Server;
+
+/// <summary>
+/// Specialization of <see cref="UpdateManager{TOutgoing,TPacketId}"/> for server to client packet sending.
+/// </summary>
+internal class ServerUpdateManager : UpdateManager<ClientUpdatePacket, ClientUpdatePacketId> {
+    /// <inheritdoc />
+    protected override int RenewalHoldMs => 5000;
+
+    /// <inheritdoc />
+    protected override int LossRenewalWaitMs => 0;
+
+    /// <inheritdoc />
+    public override void ResendReliableData(ClientUpdatePacket lostPacket) {
+        // Transports with built-in reliability (e.g., the Steam relay) don't need app-level resending
+        if (!RequiresReliability) {
+            return;
+        }
+
+        lock (Lock) {
+            CurrentUpdatePacket.SetLostReliableData(lostPacket);
+        }
+    }
+
+    /// <summary>
+    /// Find or create a packet data instance in the current packet that matches the given ID of a client.
+    /// </summary>
+    /// <param name="id">The ID of the client in the generic client data.</param>
+    /// <param name="packetId">The ID of the packet data.</param>
+    /// <typeparam name="T">The type of the generic client packet data.</typeparam>
+    /// <returns>An instance of the packet data in the packet.</returns>
+    private T FindOrCreatePacketData<T>(ushort id, ClientUpdatePacketId packetId) where T : GenericClientData, new() {
+        // A loop of its own rather than the general one with a closure for each, as the update of every player goes
+        // through here every time it is passed on
+        var packetDataCollection = GetOrCreateCollection<T>(packetId);
+        var dataInstances = packetDataCollection.DataInstances;
+        for (var i = 0; i < dataInstances.Count; i++) {
+            var existingData = (T) dataInstances[i];
+            if (existingData.Id == id) {
+                return existingData;
+            }
+        }
+
+        var packetData = new T { Id = id };
+        dataInstances.Add(packetData);
+        return packetData;
+    }
+
+    /// <summary>
+    /// Find or create a packet data instance in the current packet that matches a function.
+    /// </summary>
+    /// <param name="packetId">The ID of the packet data.</param>
+    /// <param name="findFunc">The function to match the packet data.</param>
+    /// <param name="constructFunc">The function to construct the packet data if it does not exist.</param>
+    /// <typeparam name="T">The type of the generic client packet data.</typeparam>
+    /// <returns>An instance of the packet data in the packet.</returns>
+    private T FindOrCreatePacketData<T>(
+        ClientUpdatePacketId packetId,
+        Func<T, bool> findFunc,
+        Func<T> constructFunc
+    ) where T : IPacketData, new() {
+        PacketDataCollection<T> packetDataCollection;
+
+        // Try to get existing collection and find matching data
+        if (CurrentUpdatePacket.TryGetSendingPacketData(packetId, out var iPacketDataAsCollection)) {
+            packetDataCollection = (PacketDataCollection<T>) iPacketDataAsCollection;
+
+            // Search for existing packet data
+            var dataInstances = packetDataCollection.DataInstances;
+            foreach (var existingData in dataInstances.Cast<T>().Where(findFunc)) {
+                return existingData;
+            }
+        } else {
+            // Create new collection if it doesn't exist
+            packetDataCollection = new PacketDataCollection<T>();
+            CurrentUpdatePacket.SetSendingPacketData(packetId, packetDataCollection);
+        }
+
+        // Create and add new packet data
+        var packetData = constructFunc();
+        packetDataCollection.DataInstances.Add(packetData);
+
+        return packetData;
+    }
+
+    /// <summary>
+    /// Get or create a packet data collection for the specified packet ID.
+    /// </summary>
+    private PacketDataCollection<T> GetOrCreateCollection<T>(ClientUpdatePacketId packetId)
+        where T : IPacketData, new() {
+        if (CurrentUpdatePacket.TryGetSendingPacketData(packetId, out var packetData)) {
+            return (PacketDataCollection<T>) packetData;
+        }
+
+        var collection = new PacketDataCollection<T>();
+        CurrentUpdatePacket.SetSendingPacketData(packetId, collection);
+        return collection;
+    }
+
+    /// <summary>
+    /// Send a slice packet immediately, bypassing the gameplay tick loop.
+    /// </summary>
+    /// <param name="chunkId">The ID of the chunk the slice belongs to.</param>
+    /// <param name="sliceId">The ID of the slice within the chunk.</param>
+    /// <param name="numSlices">The number of slices in the chunk.</param>
+    /// <param name="data">The raw data in the slice as a byte array.</param>
+    public void SetSliceData(byte chunkId, ushort sliceId, ushort numSlices, byte[] data) {
+        var slicePacket = new ClientUpdatePacket();
+        slicePacket.SetSendingPacketData(ClientUpdatePacketId.Slice, new SliceData {
+            ChunkId = chunkId,
+            SliceId = sliceId,
+            NumSlices = numSlices,
+            Data = data
+        });
+        SendSlicePacket(slicePacket);
+    }
+
+    /// <summary>
+    /// Set slice acknowledgement data in the current packet.
+    /// </summary>
+    /// <param name="chunkId">The ID of the chunk the slice belongs to.</param>
+    /// <param name="numSlices">The number of slices in the chunk.</param>
+    /// <param name="acked">A boolean array containing whether a certain slice in the chunk was acknowledged.</param>
+    public void SetSliceAckData(byte chunkId, ushort numSlices, bool[] acked) {
+        var sliceAckData = new SliceAckData {
+            ChunkId = chunkId,
+            NumSlices = numSlices,
+            Acked = acked
+        };
+
+        lock (Lock) {
+            CurrentUpdatePacket.SetSendingPacketData(ClientUpdatePacketId.SliceAck, sliceAckData);
+        }
+    }
+
+    /// <summary>
+    /// Add player connect data to the current packet.
+    /// </summary>
+    /// <param name="id">The ID of the player connecting.</param>
+    /// <param name="username">The username of the player connecting.</param>
+    /// <param name="saveKey">The key that identifies the player for two-player saves.</param>
+    public void AddPlayerConnectData(ushort id, string username, string saveKey) {
+        lock (Lock) {
+            var playerConnect = FindOrCreatePacketData<PlayerConnect>(id, ClientUpdatePacketId.PlayerConnect);
+            playerConnect.Username = username;
+            playerConnect.SaveKey = saveKey;
+        }
+    }
+
+    /// <summary>
+    /// Add player disconnect data to the current packet.
+    /// </summary>
+    /// <param name="id">The ID of the player disconnecting.</param>
+    /// <param name="username">The username of the player disconnecting.</param>
+    /// <param name="timedOut">Whether the player timed out or disconnected normally.</param>
+    public void AddPlayerDisconnectData(ushort id, string username, bool timedOut = false) {
+        lock (Lock) {
+            var playerDisconnect =
+                FindOrCreatePacketData<ClientPlayerDisconnect>(id, ClientUpdatePacketId.PlayerDisconnect);
+            playerDisconnect.Username = username;
+            playerDisconnect.TimedOut = timedOut;
+        }
+    }
+
+    /// <summary>
+    /// Add player enter scene data to the current packet.
+    /// </summary>
+    /// <param name="id">The ID of the player.</param>
+    /// <param name="sceneName">The name of the scene that the player entered.</param>
+    /// <param name="position">The position of the player.</param>
+    /// <param name="scale">The scale of the player.</param>
+    /// <param name="animationClipId">The ID of the animation clip of the player.</param>
+    public void AddPlayerEnterSceneData(
+        ushort id,
+        string sceneName,
+        Vector2 position,
+        bool scale,
+        ushort animationClipId
+    ) {
+        lock (Lock) {
+            var playerEnterScene =
+                FindOrCreatePacketData<ClientPlayerEnterScene>(id, ClientUpdatePacketId.PlayerEnterScene);
+            playerEnterScene.SceneName = sceneName;
+            playerEnterScene.Position = position;
+            playerEnterScene.Scale = scale;
+            playerEnterScene.AnimationClipId = animationClipId;
+        }
+    }
+
+    /// <summary>
+    /// Add player already in scene data to the current packet.
+    /// </summary>
+    /// <param name="playerEnterSceneList">An enumerable of ClientPlayerEnterScene instances to add.</param>
+    /// <param name="sceneHost">Whether the player is the scene host.</param>
+    /// <param name="sceneName">The name of the scene that this is the state of.</param>
+    public void AddPlayerAlreadyInSceneData(
+        IEnumerable<ClientPlayerEnterScene> playerEnterSceneList,
+        bool sceneHost,
+        string sceneName
+    ) {
+        var alreadyInScene = new ClientPlayerAlreadyInScene {
+            SceneHost = sceneHost,
+            SceneName = sceneName
+        };
+        alreadyInScene.PlayerEnterSceneList.AddRange(playerEnterSceneList);
+
+        lock (Lock) {
+            CurrentUpdatePacket.SetSendingPacketData(ClientUpdatePacketId.PlayerAlreadyInScene, alreadyInScene);
+        }
+    }
+
+    /// <summary>
+    /// Add player leave scene data to the current packet.
+    /// </summary>
+    /// <param name="id">The ID of the player that left the scene.</param>
+    /// <param name="sceneName">The name of the scene that the player left.</param>
+    public void AddPlayerLeaveSceneData(ushort id, string sceneName) {
+        lock (Lock) {
+            var playerLeaveScene =
+                FindOrCreatePacketData<ClientPlayerLeaveScene>(id, ClientUpdatePacketId.PlayerLeaveScene);
+            playerLeaveScene.SceneName = sceneName;
+        }
+    }
+
+    /// <summary>
+    /// Add the room a player is in now to the current packet.
+    /// </summary>
+    /// <param name="id">The ID of the player.</param>
+    /// <param name="sceneName">The name of the scene the player is in, or empty while they are in none.</param>
+    /// <param name="superseded">Pending movement fields replaced by the scene entry.</param>
+    public void AddPlayerRoomData(ushort id, string sceneName, PlayerUpdateType superseded) {
+        lock (Lock) {
+            FindOrCreatePacketData<ClientPlayerRoom>(id, ClientUpdatePacketId.PlayerRoom).SceneName = sceneName;
+            if (superseded != PlayerUpdateType.None &&
+                CurrentUpdatePacket.TryGetSendingPacketData(ClientUpdatePacketId.PlayerUpdate, out var data)) {
+                var updates = (PacketDataCollection<PlayerUpdate>) data;
+                foreach (PlayerUpdate update in updates.DataInstances) {
+                    if (update.Id == id) update.RemoveUpdates(superseded);
+                }
+            }
+        }
+    }
+
+    public void QueuePlayerUpdate(ushort id, PlayerUpdate update, PlayerUpdateType fields) {
+        lock (Lock) {
+            var playerUpdate = FindOrCreatePacketData<PlayerUpdate>(id, ClientUpdatePacketId.PlayerUpdate);
+            playerUpdate.AddUpdate(fields & ~PlayerUpdateType.ClipState);
+
+            if ((fields & PlayerUpdateType.Position) != 0) {
+                playerUpdate.Position = update.Position;
+                playerUpdate.Velocity = update.Velocity;
+            }
+            if ((fields & PlayerUpdateType.Scale) != 0) {
+                playerUpdate.Scale = update.Scale;
+            }
+            if ((fields & PlayerUpdateType.MapPosition) != 0) {
+                playerUpdate.MapPosition = update.MapPosition;
+            }
+            if ((fields & PlayerUpdateType.Animation) != 0) {
+                foreach (var animationInfo in update.AnimationInfos) {
+                    playerUpdate.AnimationInfos.Add(
+                        new AnimationInfo {
+                            ClipId = animationInfo.ClipId,
+                            Frame = animationInfo.Frame,
+                            EffectInfo = animationInfo.EffectInfo
+                        }
+                    );
+                }
+                RequestPromptSend();
+            }
+            if ((fields & PlayerUpdateType.ClipState) != 0) {
+                update.CopyClipStateTo(playerUpdate);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Update a player's map position in the current packet.
+    /// </summary>
+    /// <param name="id">The ID of the player.</param>
+    /// <param name="mapPosition">The map position of the player.</param>
+    public void UpdatePlayerMapPosition(ushort id, Vector2 mapPosition) {
+        lock (Lock) {
+            var playerUpdate = FindOrCreatePacketData<PlayerUpdate>(id, ClientUpdatePacketId.PlayerUpdate);
+            playerUpdate.AddUpdate(PlayerUpdateType.MapPosition);
+            playerUpdate.MapPosition = mapPosition;
+        }
+    }
+
+    /// <summary>
+    /// Update whether the player has a map icon.
+    /// </summary>
+    /// <param name="id">The ID of the player.</param>
+    /// <param name="hasIcon">Whether the player has a map icon.</param>
+    public void UpdatePlayerMapIcon(ushort id, bool hasIcon) {
+        lock (Lock) {
+            var playerMapUpdate = FindOrCreatePacketData<PlayerMapUpdate>(id, ClientUpdatePacketId.PlayerMapUpdate);
+            playerMapUpdate.HasIcon = hasIcon;
+        }
+    }
+
+    /// <summary>
+    /// Set that the receiving player should become scene host of their current scene.
+    /// </summary>
+    /// <param name="sceneName">The name of the scene in which the player becomes scene host.</param>
+    /// <param name="demote">If true, demotes the player from scene host to client.</param>
+    public void SetSceneHostTransfer(string sceneName, bool demote = false) {
+        var hostTransfer = new HostTransfer { SceneName = sceneName, Demote = demote };
+
+        lock (Lock) {
+            CurrentUpdatePacket.SetSendingPacketData(ClientUpdatePacketId.SceneHostTransfer, hostTransfer);
+        }
+    }
+
+    /// <summary>
+    /// Add data that a player rested at a bench or died, which respawns semi-persistent objects, to the current packet.
+    /// </summary>
+    /// <param name="id">The ID of the player.</param>
+    public void AddSemiPersistentResetData(ushort id) {
+        lock (Lock) {
+            FindOrCreatePacketData<GenericClientData>(id, ClientUpdatePacketId.SemiPersistentReset);
+        }
+    }
+
+    /// <summary>
+    /// Add the state of an arena that a player in the same scene sent to the current packet.
+    /// </summary>
+    /// <param name="update">The state of the arena.</param>
+    public void AddBattleSceneUpdateData(BattleSceneUpdate update) {
+        lock (Lock) {
+            var battleSceneUpdateCollection =
+                GetOrCreateCollection<BattleSceneUpdate>(ClientUpdatePacketId.BattleSceneUpdate);
+            battleSceneUpdateCollection.DataInstances.Add(
+                new BattleSceneUpdate {
+                    PlayerId = update.PlayerId,
+                    SceneName = update.SceneName,
+                    Path = update.Path,
+                    Status = update.Status,
+                    Wave = update.Wave,
+                    Enemies = update.Enemies
+                }
+            );
+        }
+    }
+
+    /// <summary>
+    /// Add something that happened in a room of a player in the same scene to the current packet.
+    /// </summary>
+    /// <param name="update">What happened in the room.</param>
+    public void AddBossRoomUpdateData(BossRoomUpdate update) {
+        lock (Lock) {
+            var bossRoomUpdateCollection = GetOrCreateCollection<BossRoomUpdate>(ClientUpdatePacketId.BossRoomUpdate);
+            bossRoomUpdateCollection.DataInstances.Add(
+                new BossRoomUpdate {
+                    PlayerId = update.PlayerId,
+                    SceneName = update.SceneName,
+                    Kind = update.Kind,
+                    Path = update.Path,
+                    FsmName = update.FsmName,
+                    FromState = update.FromState,
+                    ToState = update.ToState,
+                    EventName = update.EventName,
+                    VariableName = update.VariableName,
+                    DialogueSheet = update.DialogueSheet,
+                    DialogueKey = update.DialogueKey,
+                    TargetId = update.TargetId,
+                    Visit = update.Visit,
+                    Peers = update.Peers,
+                    Fight = update.Fight,
+                    DialogueText = update.DialogueText
+                }
+            );
+        }
+    }
+
+    /// <summary>
+    /// Add an update of a two-player save from another player to the current packet.
+    /// </summary>
+    /// <param name="update">The update of the two-player save.</param>
+    /// <param name="recipient">The recipient selected by the server for a room event.</param>
+    public void AddCoopSaveUpdateData(CoopSaveUpdate update, ushort? recipient = null) {
+        lock (Lock) {
+            var coopSaveUpdateCollection = GetOrCreateCollection<CoopSaveUpdate>(ClientUpdatePacketId.CoopSaveUpdate);
+            coopSaveUpdateCollection.DataInstances.Add(update.ForwardedTo(recipient));
+        }
+    }
+
+    /// <summary>
+    /// Add a hit in a two-player save from another player to the current packet.
+    /// </summary>
+    /// <param name="update">The hit.</param>
+    /// <param name="recipient">The recipient selected by the server for a room event.</param>
+    public void AddCoopHitUpdateData(CoopHitUpdate update, ushort? recipient = null) {
+        lock (Lock) {
+            var coopHitUpdateCollection = GetOrCreateCollection<CoopHitUpdate>(ClientUpdatePacketId.CoopHitUpdate);
+            coopHitUpdateCollection.DataInstances.Add(update.ForwardedTo(recipient));
+        }
+    }
+
+    /// <summary>
+    /// Add a comparison of the state of the room in a two-player save from another player to the current packet.
+    /// </summary>
+    /// <param name="update">The comparison.</param>
+    public void AddCoopCheckUpdateData(CoopCheckUpdate update) {
+        lock (Lock) {
+            var coopCheckUpdateCollection =
+                GetOrCreateCollection<CoopCheckUpdate>(ClientUpdatePacketId.CoopCheckUpdate);
+            coopCheckUpdateCollection.DataInstances.Add(
+                new CoopCheckUpdate {
+                    PlayerId = update.PlayerId,
+                    TargetId = update.TargetId,
+                    Kind = update.Kind,
+                    Data = update.Data
+                }
+            );
+        }
+    }
+
+    /// <summary>
+    /// Add a player setting update to the current packet for the receiving player: their team.
+    /// </summary>
+    /// <param name="version">How many changes of the player's settings the server has told of, this one included.
+    /// </param>
+    /// <param name="team">The team of the player.</param>
+    public void AddPlayerSettingUpdateData(ushort version, Team team) {
+        lock (Lock) {
+            var playerSettingUpdate = FindOrCreatePacketData(
+                ClientUpdatePacketId.PlayerSetting,
+                packetData => packetData.Self,
+                () => new ClientPlayerSettingUpdate { Self = true }
+            );
+
+            playerSettingUpdate.Version = version;
+            playerSettingUpdate.UpdateTypes.Add(PlayerSettingUpdateType.Team);
+            playerSettingUpdate.Team = team;
+        }
+    }
+
+    /// <summary>
+    /// Add a player setting update to the current packet for another player: all of their settings.
+    /// </summary>
+    /// <param name="id">The ID of the player.</param>
+    /// <param name="version">How many changes of the player's settings the server has told of, this one included.
+    /// </param>
+    /// <param name="team">The team of the player.</param>
+    /// <param name="skin">What the player wears through skin mods, as the text of a <c>SkinLook</c>.</param>
+    /// <param name="crestType">The type of crest that the player has.</param>
+    public void AddOtherPlayerSettingUpdateData(
+        ushort id,
+        ushort version,
+        Team team,
+        string skin,
+        CrestType crestType
+    ) {
+        lock (Lock) {
+            var playerSettingUpdate = FindOrCreatePacketData(
+                ClientUpdatePacketId.PlayerSetting,
+                packetData => packetData.Id == id && !packetData.Self,
+                () => new ClientPlayerSettingUpdate { Id = id }
+            );
+
+            playerSettingUpdate.Version = version;
+            playerSettingUpdate.UpdateTypes.Add(PlayerSettingUpdateType.Team);
+            playerSettingUpdate.Team = team;
+            playerSettingUpdate.UpdateTypes.Add(PlayerSettingUpdateType.Skin);
+            playerSettingUpdate.Skin = skin;
+            playerSettingUpdate.UpdateTypes.Add(PlayerSettingUpdateType.Crest);
+            playerSettingUpdate.CrestType = crestType;
+        }
+    }
+
+    /// <summary>
+    /// Update the server settings in the current packet.
+    /// </summary>
+    /// <param name="serverSettings">The ServerSettings instance.</param>
+    public void UpdateServerSettings(ServerSettings serverSettings) {
+        var serverSettingsUpdate = new ServerSettingsUpdate { ServerSettings = serverSettings };
+
+        lock (Lock) {
+            CurrentUpdatePacket.SetSendingPacketData(ClientUpdatePacketId.ServerSettingsUpdated, serverSettingsUpdate);
+        }
+    }
+
+    internal void SetRoomPause(RoomPauseState state) {
+        lock (Lock) {
+            CurrentUpdatePacket.SetSendingPacketData(ClientUpdatePacketId.RoomPause, new RoomPauseUpdate { State = state });
+        }
+    }
+
+    /// <summary>
+    /// Set that the client is disconnected from the server with the given reason.
+    /// </summary>
+    /// <param name="reason">The reason for the disconnect.</param>
+    public void SetDisconnect(DisconnectReason reason) {
+        var serverClientDisconnect = new ServerClientDisconnect { Reason = reason };
+
+        lock (Lock) {
+            CurrentUpdatePacket.SetSendingPacketData(
+                ClientUpdatePacketId.ServerClientDisconnect,
+                serverClientDisconnect
+            );
+        }
+    }
+
+    /// <summary>
+    /// Add a chat message to the current packet.
+    /// </summary>
+    /// <param name="message">The string message.</param>
+    public void AddChatMessage(string message) {
+        lock (Lock) {
+            var packetDataCollection = GetOrCreateCollection<ChatMessage>(ClientUpdatePacketId.ChatMessage);
+            packetDataCollection.DataInstances.Add(new ChatMessage { Message = message });
+        }
+    }
+}

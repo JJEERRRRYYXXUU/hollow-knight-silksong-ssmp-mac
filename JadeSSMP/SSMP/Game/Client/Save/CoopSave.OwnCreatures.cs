@@ -1,0 +1,5390 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using HutongGames.PlayMaker;
+using MonoMod.RuntimeDetour;
+using SSMP.Game.Client.Entity;
+using SSMP.Networking.Packet.Data;
+using SSMP.Util;
+using UnityEngine;
+using CombatMetrics = SSMP.Logging.CombatMetrics;
+using Logger = SSMP.Logging.Logger;
+using Diag = SSMP.Logging.Diag;
+using CombatSurvey = SSMP.Logging.CombatSurvey;
+
+namespace SSMP.Game.Client.Save;
+
+// SSMP.Fsm hides the Fsm type of PlayMaker in this namespace
+using Fsm = HutongGames.PlayMaker.Fsm;
+
+/// <summary>
+/// The creatures that every game runs by itself as the room's own (see OwnCreatures), kept to how the scene host's
+/// game has them. Each one rolls what the scene host's rolls, by its place in the room, and takes the same hits, so it
+/// does what that one does as long as nothing that only one game has, like where its own player stands, takes it
+/// somewhere else.
+///
+/// As a creature of the scene host's goes from one state to another, the members in the room are told which state it
+/// went to, how many times its actions had rolled before and where it was. A creature of theirs that did not take the
+/// same step, a moment before or after, takes it from the same rolls, the way the game goes there from the state it is
+/// in, so that what the game does on the way is done too. Set straight into its song from a walk, it skipped the step
+/// that stops the walk first, which the scene host's had no need of, as it had begun the song standing, and crawled on
+/// as it sang (USER 11-14 "边唱边移动"; USER 11-15 "唱歌这步就应该带着停下脚步，而不是去问房主走没走"). It hears every player's
+/// song in every game, and each number of a song comes from the dice of that song (see SharedDice.RollForSong): which
+/// song it is goes with each step, and one that takes the step goes on from that song. A member who comes into the
+/// room is told where each one is and what it does, or that it is dead, which theirs then is too. One that dies in any
+/// game dies in the others as well, whatever killed it there: a blow that killed it in one game took less in another
+/// that took the blows of both players in another order (see EnemyHealthCoop).
+///
+/// What a creature does and what it loses is the same in every game, but not to the unit where it does it, as two games
+/// are never at the same moment. It is put where the scene host's was only as it makes a move, and only where it is far
+/// from there or out of sight (see <see cref="StaysNear"/>): what it looks at the players for goes as there (see
+/// <see cref="SeeTargetAsTold"/>). What happens to it plays where it is as the word comes, turned as there: a blow, a
+/// block that it strikes back from, a hurt of a player that ends its run, its death (USER 12-01 "很多不一定要精准到一定要挪
+/// 到当时房主的角度之类的程度，比如说受击，比如说怪扔出去的东西砸到人之类的", "就像沙克拉冲刺撞到人为止，我当时说其他人那边都只需要在收到的
+/// 时候让沙克拉表演停，不需要挪到真的撞到人的位置", "怪物血量什么的可靠传递，其他的，着重于演出的，就并不需要卡的这么死，网络是很脆弱的，延迟的
+/// 波动也是很大的，一直闪来闪去观感很差的"). Put there at each such step, as before, it jumped by more than a unit 630
+/// times in the logs of 11-29, by the rules of 12-01.
+///
+/// A step that goes by where the players are - whether one stands in a range, where the one it goes after is, how far -
+/// is the scene host's to take, and so is a step that another state machine told it, which decided by them too, but
+/// for those of a leap at the player of the game, which that game plays to its end by itself (see
+/// CoopSave.OwnCatches), and those of a talk, which each game plays to its end at its player's pace (see
+/// CoopSave.OwnTalks). In the other games the creature waits for it there: each of them has the players a moment late
+/// and a little elsewhere, and a boss chose other moves in each game. A look that matters for one blow alone is each
+/// game's own: where a run at the player ends (see <see cref="EndsRun"/>), and whether a blow that the creature repeats
+/// by itself goes on or ends (see <see cref="ChecksRepeat"/>). A state that moves the creature after a player all along
+/// is wholly the scene host's (see <see cref="KeepsAfterAPlayer"/>; USER 11-30 "虽然看人，但是只影响那一下，主机的“继续砸/
+/// 收招”过来如果错位也可以矫正的就没有很大的问题，这种就不要等房主挑了，这和沙克拉的冲人一致，其他冲人的怪也可以沿用。但是像
+/// 飞行小怪那样整个过程持续根据玩家位置移动的，位移很容易累加的还是全听房主。包括倒地，眩晕之类的根据当时那个玩家位置倒的也还
+/// 是让房主传过来"). Whom it goes after comes with each step, and a member who comes in takes its health too. All else
+/// of a move each game plays itself, with the same dice: what it rolls goes by the rolls that came with the step, so
+/// nothing waits for a number (USER 11-15 "总之以房主那边传过来的招式为单位。尽量需要的随机数就一起过来，应该不会出现中途等房主
+/// 一个随机数的情况吧").
+///
+/// A part of such a creature with state machines of its own that looks at a player, like a hand of the boss at the end
+/// of the second act, which aims its blades where the player it goes after stands, takes its steps as the creature
+/// does: those that go by where the players are, and those that the creature or another part told it, are the scene
+/// host's, and those are the ones that the scene host's game tells, as a part steps on many times in each move (see
+/// <see cref="TakesOwnSteps"/>).
+/// </summary>
+internal partial class CoopSave {
+    /// <summary>
+    /// How far a creature that every game runs by itself may have stood from where the scene host's stood as both took
+    /// the same step, before the log tells it: it is moved only as it makes a move (see OnOwnCreature).
+    /// </summary>
+    private const float OwnCreatureDrift = 0.5f;
+
+    private const float DiagSnapDistance = 0.3f;
+
+    private readonly Dictionary<Fsm, float> _diagAwaitedSince = new();
+
+    /// <summary>
+    /// Distance within which an external event can play without moving the local creature.
+    /// </summary>
+    private const float OwnCreatureNear = 3f;
+
+    /// <summary>
+    /// What an update of a creature that every game runs by itself is when it tells a member who has just come in
+    /// which state it is in here (see TellOwnState), which their own takes as it comes, wherever it is.
+    /// </summary>
+    private const ushort OwnToldPart = 9;
+
+    /// <summary>
+    /// The <see cref="CoopSaveUpdate.Key"/> of the word of a death of a creature that every game runs by itself that
+    /// tells a member who has just come in that it lies dead here (see TellLyingDead): it drops nothing there and is no
+    /// kill in the journal. That of one that died for good, not by a death of its own that its state machines play, is
+    /// 1, and 0 that of any other.
+    /// </summary>
+    private const ulong OwnLyingDeadKey = 2;
+
+    /// <summary>
+    /// What an update of a creature that every game runs by itself is when it tells a step that a blow of another
+    /// player than this game's set off here as the game took the blow, which every other game takes where its own
+    /// creature is (see MovesAt), with that player in <see cref="CoopSaveUpdate.Key"/>, as a throw names a player
+    /// (see ThrownThings.CodeOf), and the number of the blow in their game in <see cref="CoopSaveUpdate.Sequence"/>:
+    /// their game plays it with the moment that the game stands still for, the feel of their blow, which every other
+    /// game leaves out, but for a parry of the creature, which every game plays (see CoopHits.TakesAnothersBlow).
+    /// </summary>
+    private const ushort OwnStruckPart = 10;
+
+    /// <summary>
+    /// What an update of a creature that every game runs by itself is when it tells a step that a blow of this game's
+    /// player set off here as the game took the blow, which every other game takes where its own creature is (see
+    /// StaysWhereItIs), without the moment that the game stands still for, which is this game's player's feel of their
+    /// blow, but for a parry of the creature, which every game plays (see CoopHits.TakesAnothersBlow). So is a step
+    /// that this game took as it struck back at a blow of another player at the word of their game, which played it
+    /// first (see CoopSave.OwnStrikeBacks). The number of a blow of this game's player is in
+    /// <see cref="CoopSaveUpdate.Key"/> (see CoopSave.OwnBlowSteps).
+    /// </summary>
+    private const ushort OwnHostStruckPart = 11;
+
+    /// <summary>
+    /// What an update of a creature that every game runs by itself is when it tells that the scene host's game is
+    /// through with a blow of another player on it, whatever the blow set off there, with that player in
+    /// <see cref="CoopSaveUpdate.Key"/> and the number of the blow in their game in
+    /// <see cref="CoopSaveUpdate.Sequence"/>: their game waits for an answer to it no more (see TellStrikeDone).
+    /// </summary>
+    private const ushort OwnStrikeDonePart = 14;
+
+    /// <summary>
+    /// Where in the values of an update of a creature that every game runs by itself the place of the player that it
+    /// goes after is, beside it, as the game that took the step had them: x, then y (see SeeTargetAsTold).
+    /// </summary>
+    private const int OwnBesideValue = 8;
+
+    /// <summary>
+    /// Where in the values of an update of a creature that every game runs by itself that tells a member who has just
+    /// come into the room which state it is in here (see TellOwnState) whether it is shown here is: 1, or 0 for out of
+    /// sight.
+    /// </summary>
+    private const int OwnShownValue = 10;
+
+    /// <summary>
+    /// Where in the values of an update of a creature that every game runs by itself its health is, which a member who
+    /// has just come into the room is told with it (see TellOwnState).
+    /// </summary>
+    private const int OwnHealthValue = 11;
+
+    /// <summary>
+    /// The most steps that a state machine takes through the states between on its way into a step of the scene host's
+    /// (see WalkInto).
+    /// </summary>
+    private const int MaxWayInSteps = 16;
+
+    /// <summary>
+    /// The hooks that see the creatures that every game runs by itself go from one state to another and die.
+    /// </summary>
+    private readonly List<Hook?> _ownCreatureHooks = [];
+
+    /// <summary>
+    /// Whether a creature that every game runs by itself dies as another game told, which is not told back.
+    /// </summary>
+    private bool _dyingAsTold;
+
+    /// <summary>
+    /// The player whose blow the creature that dies as another game told died of there, with the number of the blow in
+    /// their game, or null for none.
+    /// </summary>
+    private (ushort Striker, uint Strike)? _dyingOfBlow;
+
+    /// <summary>
+    /// The blow of another player, by their ID and its number in their game, that each creature whose state machines
+    /// play its death died of there, as their game told, and died of here as told: the blow comes after the word of the
+    /// death, and kills it no second time, nor do the blows of theirs before it that waited here (see
+    /// <see cref="DiedOfBlow"/>).
+    /// </summary>
+    private readonly Dictionary<HealthManager, (ushort Striker, uint Strike)> _diedOfBlows = new();
+
+    /// <summary>
+    /// The creatures that every game runs by itself that the game has die now (HealthManager.Die), with, for one whose
+    /// death this game tells, the words of the steps that its state machines take in it, and whether each is one that
+    /// the game hands them (see <see cref="OnOwnCreatureDie"/>), or null.
+    /// </summary>
+    private readonly Dictionary<HealthManager, List<(CoopSaveUpdate Word, bool Handed)>?> _dying = new();
+
+    /// <summary>
+    /// The events by which the game hands a creature's death to its state machines (HealthManager.Die).
+    /// </summary>
+    private static readonly HashSet<string> DeathEvents = ["ZERO HP", "LAVA DEATH", "FATAL DAMAGE"];
+
+    /// <summary>
+    /// The actions by which a state goes by where the players are: those that look at where the player whom the
+    /// creature goes after is, how far, whether it passed them, whether a player stands in one of its ranges, or
+    /// whether this game's player has come into place, and those that look at whether a player sees the creature or
+    /// at how many things are in a zone that a player comes into, like a creature that waits to be seen, or until no
+    /// player is near to come out again: each game's player sees it and comes near at other moments (USER 11-24 "可以
+    /// 把更多的怪本地化吗"). Facing one leaves where it goes as it is, and a song a creature hears in every game (see
+    /// SharedDice.RollForSong).
+    /// </summary>
+    private static readonly HashSet<string> PlayerWayActionTypes = new(
+        Entity.Action.ActionRegistry.TargetedFsmActionTypes
+            .Where(type => !type.StartsWith("Face") && type is not ("Tk2DAnimationByDirection" or "TakeSilk"))
+            .Concat([
+                "CheckAlertRangeByName", "WaitForHeroInPosition", "CheckOutOfCamera", "GameObjectIsVisible",
+                "CheckTrackTriggerCount", "CheckTrackTriggerCountV2"
+            ])
+    );
+
+    /// <summary>
+    /// The variables that the actions by which a state goes by where the players are store, for each state machine of
+    /// a creature that every game runs by itself whose steps this game has looked at (see PlayerWayValuesOf).
+    /// </summary>
+    private readonly Dictionary<Fsm, HashSet<string>> _playerWayValues = new();
+
+    /// <summary>
+    /// The variables in which each state of a creature that every game runs by itself that was left by itself at a step
+    /// of the scene host's keeps what its looks at the players find (see <see cref="LookedUpBy"/>).
+    /// </summary>
+    private readonly Dictionary<FsmState, HashSet<string>> _lookedUpBy = new();
+
+    /// <summary>
+    /// The variables that hold a value that each game has for itself, for each state machine of a creature that every
+    /// game runs by itself whose steps this game has looked at (see ChoosesByOwnValue).
+    /// </summary>
+    private readonly Dictionary<Fsm, HashSet<string>> _ownValues = new();
+
+    /// <summary>
+    /// The variables that hold a value that something else gives each game, for each state machine of a creature that
+    /// every game runs by itself whose steps this game has looked at (see GivenValuesOf).
+    /// </summary>
+    private readonly Dictionary<Fsm, HashSet<string>> _givenValues = new();
+
+    /// <summary>
+    /// The variables that may hold what a look at the players found, or a value that something else gives each game,
+    /// for each state machine of a creature that every game runs by itself whose steps this game has looked at (see
+    /// LookedOrGivenValuesOf).
+    /// </summary>
+    private readonly Dictionary<Fsm, HashSet<string>> _lookedOrGivenValues = new();
+
+    /// <summary>
+    /// The variables that the machines of each loaded room that run by the scene host's word, and the creatures of it
+    /// that every game runs by itself, set on other state machines, by the name of the state machine and of the
+    /// variable (see MachineSetValues).
+    /// </summary>
+    private readonly Dictionary<string, Dictionary<string, HashSet<string>>> _machineSetValues = new();
+
+    /// <summary>
+    /// Whether each state machine of a creature that every game runs by itself whose steps this game has taken makes
+    /// moves of it (see MakesMoves).
+    /// </summary>
+    private readonly Dictionary<Fsm, bool> _makesMoves = new();
+
+    /// <summary>
+    /// The kinds of actions that look where the players are and move nothing, and those that do nothing to the body of
+    /// their creature: they keep counts, times and places of their state machine and test them, find things, wait, tell
+    /// events, set what other state machines go by, show effects, spawn things or set what blows do to it. A state
+    /// machine of these alone watches the players and makes no move (see <see cref="MakesMoves"/>).
+    /// </summary>
+    private static readonly HashSet<string> WatchingActionTypes = [
+        "CheckAlertRange", "CheckAlertRangeByName", "CheckTargetDirection", "CheckTrackTriggerCount",
+        "CheckTrackTriggerCountV2", "CheckHeroPerformanceRegion", "CheckHeroPerformanceRegionV2", "CheckOutOfCamera",
+        "GameObjectIsVisible", "Trigger2dEvent", "GetDistance", "GetDistanceV2",
+        "SetFloatValue", "SetIntValue", "SetBoolValue", "SetStringValue", "FloatAdd", "IntAdd", "FloatClamp",
+        "IntClamp", "FloatMultiply", "FloatOperator", "IntOperator", "BoolFlip", "BoolOperator", "FloatCompare",
+        "IntCompare", "BoolTest", "BoolAllTrue", "BoolNoneTrue", "FloatTestToBool", "IntSwitch", "FloatSwitch",
+        "RandomFloat", "RandomInt", "RandomBool", "Wait", "WaitRandom", "NextFrameEvent", "SendEvent",
+        "SendEventByName", "SendEventByNameV2", "AddEventRegister", "PlayParticleEmitterInState",
+        "PreventInvincibleEffect", "SetInvincible", "CheckFacingTarget", "FindNamedChild", "FloatSubtract",
+        "FloatDivide", "PlayerdataIntCompare", "GetAngleToTarget2D", "PlayAudioEvent", "TakeSilk", "AddUsingSilk",
+        "RemoveUsingSilk", "GetXDistance", "GetYDistance", "GetPosition2d", "GetPosition2D", "GetScale", "GetParent",
+        "GetVector2XY", "SetVector2XY", "FindAlertRange", "FindClosest", "FloatInRange", "FloatAddRandom",
+        "RandomlyFlipFloat", "ClampAngleByScale", "BoolTestMulti", "BoolTestToGameObject", "CheckXPosition",
+        "CheckYPosition", "CheckIfToolEquipped", "CheckIsBlackThreaded", "RayCast2dV2", "SendRandomEvent",
+        "SendRandomEventV4", "SendEventToRegister", "SetFsmBool", "SetFsmFloat", "SetFsmGameObject", "SetFsmVector2",
+        "SpawnObjectFromGlobalPool", "Tk2dWatchAnimationEvents", "TransitionToAudioSnapshot"
+    ];
+
+    /// <summary>
+    /// The message that sets whether a creature is struck by nails (see HealthManager).
+    /// </summary>
+    private const string NailImmunityMessage = "SetImmuneToNailAttacks";
+
+    /// <summary>
+    /// The kinds of actions that do what they do to the object that they are given alone: put it, set it going, turn
+    /// it, size it, hang it elsewhere, switch it or its collider on or off, set how fast its particles fly, or tell it
+    /// something. Given another object than their creature, they do nothing to its body (see
+    /// <see cref="OnlyWatches"/>).
+    /// </summary>
+    private static readonly HashSet<string> ObjectActionTypes = [
+        "SetCollider", "SetPositionToObject2D", "SetPosition", "SetPosition2d", "SetPosition2D", "SetVelocityAsAngle",
+        "SetRotation", "SetScale", "SetParent", "ActivateGameObject", "ActivateGameObjectDelay",
+        "SetParticleEmissionSpeed", "SendMessage"
+    ];
+
+    /// <summary>
+    /// The field of each kind of <see cref="ObjectActionTypes"/> that holds the object it is given, by type, for the
+    /// types that were looked up.
+    /// </summary>
+    private static readonly Dictionary<Type, FieldInfo?> ObjectFields = new();
+
+    /// <summary>
+    /// Whether a step of the scene host's into each state of each state machine of a creature that every game runs by
+    /// itself, whose steps this game has taken, leads it on a way that puts it at a place of its own (see
+    /// PutsItselfOnItsWay).
+    /// </summary>
+    private readonly Dictionary<(Fsm Fsm, string State), bool> _putsItself = new();
+
+    /// <summary>
+    /// Whether each state of a creature that every game runs by itself, or of a part of it, whose steps this game has
+    /// looked at puts something where the player that the creature goes after is (see PlacesByPlayer).
+    /// </summary>
+    private readonly Dictionary<FsmState, bool> _placesByPlayer = new();
+
+    /// <summary>
+    /// How each state of a creature that every game runs by itself, by each event, whose steps this game has looked at
+    /// ends a run at the player it goes after (see RunEndOf).
+    /// </summary>
+    private readonly Dictionary<(FsmState State, string Event), RunEnd> _runEnds = new();
+
+    /// <summary>
+    /// The blows that each state machine of a creature that every game runs by itself, whose steps this game has looked
+    /// at, repeats by itself, by the count of each, with the states on the way of the blow back to itself (see
+    /// RepeatsOf).
+    /// </summary>
+    private readonly Dictionary<Fsm, Dictionary<string, HashSet<FsmState>>> _repeats = new();
+
+    /// <summary>
+    /// Whether each state of a creature that every game runs by itself, whose steps this game has looked at, checks
+    /// whether a blow that the creature repeats by itself goes on (see ChecksRepeat).
+    /// </summary>
+    private readonly Dictionary<FsmState, bool> _checksRepeat = new();
+
+    /// <summary>
+    /// Whether each state of a creature that every game runs by itself, by each event, whose steps this game has looked
+    /// at goes on by what its creature does itself, with when the state that its state machine was in had started, or
+    /// -1 for a state that it was not in (see GoesOnByItself).
+    /// </summary>
+    private readonly Dictionary<(FsmState State, string Event), (bool Goes, float InSince)> _goesOnByItself = new();
+
+    /// <summary>
+    /// The variables of each state machine of a creature that every game runs by itself, whose steps this game has
+    /// looked at, that may hold what a look at a player found, a roll, or a value that each game has for itself (see
+    /// ValuesNotOfItsOwn).
+    /// </summary>
+    private readonly Dictionary<Fsm, HashSet<string>> _valuesNotOfItsOwn = new();
+
+    /// <summary>
+    /// The variables that any state machine of each loaded room sets on other state machines, by the name of the state
+    /// machine and of the variable (see RoomSetValues).
+    /// </summary>
+    private readonly Dictionary<string, Dictionary<string, HashSet<string>>> _roomSetValues = new();
+
+    /// <summary>
+    /// The kinds of actions that send their state on by what its creature does itself, with what they are given: a
+    /// test of a number or a switch of its state machine, where it is against a mark or on which side of one, what a
+    /// wall or the ground does to it as it moves, or the end of a while (see GoesOnByItself). The body of a creature
+    /// touches no player: the body of this game's player goes through creatures, and the figures of the others are
+    /// triggers. Not the next frame: sent a frame after the state's looks at the players, it is the way that they did
+    /// not take (review of 26d9231: a scout that looked once and went on to dig the next frame dug in every game that
+    /// follows the scene host's).
+    /// </summary>
+    private static readonly HashSet<string> OwnWayActionTypes = [
+        "FloatCompare", "FloatTestToBool", "FloatSwitch", "IntCompare", "IntSwitch", "BoolTest", "BoolTestMulti",
+        "BoolAllTrue", "BoolAnyTrue", "BoolNoneTrue", "CheckXPosition", "CheckYPosition", "CheckYPositionV2",
+        "CheckTargetDirection", "CheckCollisionSide", "CheckCollisionSideEnter", "RayCast2d", "RayCast2dV2",
+        "CheckIsCharacterGrounded", "Wait"
+    ];
+
+    /// <summary>
+    /// The kinds of actions that work out a number or a switch of their state machine from what they are given alone:
+    /// how far its creature is from a mark, where it is, how fast it goes, what a ray from it hits, what it touches of
+    /// the walls and the ground, or other numbers and switches (see ValuesNotOfItsOwn).
+    /// </summary>
+    private static readonly HashSet<string> OwnValueActionTypes = [
+        "GetXDistance", "GetYDistance", "GetDistance", "GetDistanceV2", "GetPosition", "GetPosition2d", "GetPosition2D",
+        "GetVelocity2d", "GetSpeed2d", "GetScale", "GetAngleToTarget2D", "SetFloatValue", "SetFloatValueV2",
+        "SetIntValue", "SetBoolValue", "SetBoolValueAtTime", "FloatAdd", "FloatAddV2", "FloatSubtract", "FloatMultiply",
+        "FloatMultiplyV2", "FloatDivide", "FloatOperator", "FloatAbs", "FloatClamp", "FloatMinClamp", "FloatInRange",
+        "FloatSignToBool", "IntAdd", "IntOperator", "IntClamp", "IntTestToBool", "IntCompareToBool", "BoolFlip",
+        "BoolOperator", "ConvertIntToFloat", "ConvertFloatToInt", "ConvertBoolToFloat", "ConvertBoolToInt"
+    ];
+
+    /// <summary>
+    /// The kinds of actions that look at the players whatever they are given: whether one stands in a range of the
+    /// creature, plays near it, has come into place, is seen or sees it, or how many are in a zone. So does an action
+    /// that feels what touches it, which may be a player, and one that is given a player, like a look at the side of
+    /// the creature that they are on (see IsPlayerLook).
+    /// </summary>
+    private static readonly HashSet<string> PlayerLookActionTypes = [
+        "CheckAlertRange", "CheckAlertRangeByName", "CheckHeroPerformanceRegion", "CheckHeroPerformanceRegionV2",
+        "WaitForHeroInPosition", "CheckOutOfCamera", "GameObjectIsVisible", "CheckTrackTriggerCount",
+        "CheckTrackTriggerCountV2"
+    ];
+
+    /// <summary>
+    /// The kinds of looks that send their events by name: they hold the name of an event where others hold the event
+    /// (see SendsIn).
+    /// </summary>
+    private static readonly HashSet<string> NamedEventLookTypes = [
+        "CheckAlertRangeByName", "CheckCanSeeHero", "GetCanSeeHero", "GetCanSeeHeroV2", "SendTrigger2DEventByName"
+    ];
+
+    /// <summary>
+    /// The fields of each of those kinds of looks that hold the name of an event, by type, for the types that were
+    /// looked up, and none of any other kind (see NamedEventFieldsOf).
+    /// </summary>
+    private static readonly Dictionary<Type, FieldInfo[]> NamedEventFields = new();
+
+    /// <summary>
+    /// The fields of each kind of action that hold an object it is given, other than where it keeps what it found, by
+    /// type, for the types that were looked up (see GivenAPlayer).
+    /// </summary>
+    private static readonly Dictionary<Type, FieldInfo[]> GivenObjectFields = new();
+
+    /// <summary>
+    /// How fast, in units a second, a creature goes as it runs at the player it goes after (see EndsRun), rather than
+    /// standing as the player comes near or gets past it: one that stands its ground and turns round to a player who
+    /// comes past it chooses to turn or not by where the player is, which stays the scene host's, as every such pick.
+    /// The big pilgrim runs past at 18.
+    /// </summary>
+    private const float RunsPastSpeed = 3f;
+
+    /// <summary>
+    /// How a state ends a run of its creature at the player it goes after (see RunEndOf): not at all, whichever way the
+    /// creature goes, or only as it goes across or up and down, the way along which the player comes to be on another
+    /// side of it.
+    /// </summary>
+    [Flags]
+    private enum RunEnd {
+        None = 0,
+        EitherWay = 1,
+        Across = 2,
+        Upright = 4
+    }
+
+    /// <summary>
+    /// The kinds of actions that look how far the player that the creature goes after is (see RunEndOf,
+    /// <see cref="PlaceLookActionTypes"/>).
+    /// </summary>
+    private static readonly HashSet<string> DistanceLookActionTypes = [
+        "GetXDistance", "GetYDistance", "GetDistance", "GetDistanceV2"
+    ];
+
+    /// <summary>
+    /// The kinds of actions that look where the player that the creature goes after is from it: how far, on which side
+    /// of it, or whether it has passed them (see ChecksRepeat).
+    /// </summary>
+    private static readonly HashSet<string> PlaceLookActionTypes = [
+        ..DistanceLookActionTypes, "CheckTargetDirection", "CheckPassedTarget"
+    ];
+
+    /// <summary>
+    /// The kinds of actions that set a number of their state machine anew, like the count of a blow that their creature
+    /// is to repeat (see ComesInAsItWas).
+    /// </summary>
+    private static readonly HashSet<string> CountSetActionTypes = [
+        "SetIntValue", "SetFloatValue", "RandomInt", "RandomFloat"
+    ];
+
+    /// <summary>
+    /// The kinds of actions that test a number or a switch of their state machine, or where their creature is, as their
+    /// state starts or at every frame, and send the state on by it (see RunEndOf, TestsOnlyAtStart).
+    /// </summary>
+    private static readonly HashSet<string> TestActionTypes = [
+        "BoolTest", "BoolTestMulti", "BoolAllTrue", "BoolAnyTrue", "BoolNoneTrue", "FloatCompare", "FloatSwitch",
+        "IntCompare", "IntSwitch", "CheckXPosition", "CheckYPosition"
+    ];
+
+    /// <summary>
+    /// While a state machine goes through the states between into a step of the scene host's (see WalkInto): the
+    /// states of the part of it that the step goes round in, the step, and the states that it went through.
+    /// </summary>
+    private HashSet<string>? _wayInLoop;
+
+    private CoopSaveUpdate? _wayInStep;
+    private string? _wayInFrom;
+    private readonly List<string> _wayInStates = [];
+
+    /// <summary>
+    /// Where a creature that had not got up yet rests, while it gets up on its way into a step of the scene host's (see
+    /// WalkInto): until it comes to the step, the states on the way, and what they set off, play no sound and shake no
+    /// camera (see <see cref="EnterQuietOnTheWay"/>), and the rest does not look where the players are.
+    /// </summary>
+    private FsmState? _gettingUpFrom;
+
+    /// <summary>
+    /// While a state machine goes on in a frame through what is left of a way of its own (see PlayOnInAFrame): that
+    /// state machine, the state that it started from, the state of the step of the scene host's, and the states that it
+    /// gets to only through the one it started from; and the states that it went through.
+    /// </summary>
+    private PlayOn? _playOn;
+
+    private readonly List<string> _playedOn = [];
+
+    /// <summary>
+    /// A state machine that goes on in a frame through what is left of a way of its own (see <see cref="_playOn"/>).
+    /// </summary>
+    private readonly record struct PlayOn(Fsm Fsm, FsmState From, string Step, HashSet<FsmState> Only);
+
+    /// <summary>
+    /// The player whose game's step of a creature that every game runs by itself this game took last, as the scene
+    /// host's (see OnOwnCreature).
+    /// </summary>
+    private ushort _stepsHost;
+
+    /// <summary>
+    /// The steps that a state machine of a creature that every game runs by itself took here one after another within
+    /// one frame, that the members in the room were told with nothing else between them (see
+    /// <see cref="RoundsBefore"/>): the state that each left, its state, what another state machine set on it there,
+    /// and how many words there were before it.
+    /// </summary>
+    private readonly List<(FsmState? Left, FsmState State, List<string> SetOnIt, int WordsBefore)> _toldInARow = [];
+
+    /// <summary>
+    /// The state machine that took the steps told in a row, the frame in which it did, and how many words there were
+    /// after them (see <see cref="_toldInARow"/>).
+    /// </summary>
+    private (Fsm Fsm, int Frame, uint Order) _toldInARowOf;
+
+    /// <summary>
+    /// Whether each state of a creature that every game runs by itself that it went round to does nothing but search
+    /// (see <see cref="Searches"/>).
+    /// </summary>
+    private readonly Dictionary<FsmState, bool> _searches = new();
+
+    /// <summary>
+    /// The kinds of actions of a search (see <see cref="Searches"/>): those that look, reckon, roll or pick, set what
+    /// their state machine keeps, or put something, as the next round puts it anew.
+    /// </summary>
+    private static readonly HashSet<string> SearchActionTypes = [
+        ..OwnWayActionTypes, ..OwnValueActionTypes, ..PlayerLookActionTypes, "RandomFloat", "RandomInt", "RandomBool",
+        "SendRandomEvent", "SendRandomEventV2", "SendRandomEventV3", "SendRandomEventV4", "GetRandomChild",
+        "GetRandomObject", "FindClosest", "GetColliderRange", "GetSceneDimensions", "GetFsmString", "GameObjectCompare",
+        "StringSwitch", "GetVector2XY", "GetVector3XYZ", "SetVector2XY", "SetVector3XYZ", "SetVector2Value",
+        "SetVector3Value", "Vector2Multiply", "ConvertAngleToVector2", "DistanceBetweenPoints",
+        "GetDifferenceBetweenFloats", "NextFrameEvent", "SetMeshRenderer", "SetPosition", "SetPosition2d",
+        "SetPosition2D", "SetPositionToObject", "SetPositionToObject2D", "Translate", "TranslateRandom"
+    ];
+
+    /// <summary>
+    /// Watches the creatures that every game runs by itself go from one state to another and die.
+    /// </summary>
+    private void RegisterOwnCreatureHooks() {
+        const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+        OwnThreads.SendToRoomMembers = SendToRoomMembers;
+        CoopHits.ReplayedStrike = TookOthersBlow;
+        CoopHits.TakesOthersExtract = TakeOthersExtract;
+        CoopHits.WaitsForAMove = struck => PlaysMoveThrough(struck) != null;
+        CoopHits.DiedOfBlow = DiedOfBlow;
+        OwnCreatures.HasNoHealthAsTold = HasNoHealthAsTold;
+        OwnCreatures.MakesAlike = machine => LayoutOf(machine.gameObject) != null;
+        OwnCreatures.VisitOf = VisitOf;
+        OwnCreatures.BeatOf = BeatOf;
+        SharedDice.RoomRollName = RoomRollNameOf;
+        GamePatcher.OrderOfPlayer = OrderOf;
+        GamePatcher.RoomTime = () => RoomTime;
+        GamePatcher.TellsLarvaRound = (range, round, holds) => SendToRoomMembers(LarvaRound(range, round, holds));
+        GamePatcher.TellsWalk = TellOwnWalk;
+        GamePatcher.SceneHostsMotion = MotionBySceneHost;
+        GamePatcher.WaitsForPursuitRange = WaitsForPursuitRange;
+        ToldParts.OwnPick = OwnPickOf;
+        ToldParts.ToldOwnPick = TellOwnPick;
+        EntityManager.PicksOwnGroup = PickOwnGroup;
+        _ownCreatureHooks.Add(CreateHook(
+            typeof(Fsm).GetMethod("SwitchState", flags, null, [typeof(FsmState)], null),
+            new Action<Action<Fsm, FsmState>, Fsm, FsmState>(OnOwnCreatureStep)
+        ));
+
+        // Its picks of a child of an object of the room at random, which go as the scene host's game picked (see
+        // CoopSave.OwnPicks)
+        _ownCreatureHooks.Add(CreateHook(
+            typeof(HutongGames.PlayMaker.Actions.GetRandomChild).GetMethod(
+                "DoGetRandomChild", flags, null, Type.EmptyTypes, null
+            ),
+            new Action<Action<HutongGames.PlayMaker.Actions.GetRandomChild>,
+                HutongGames.PlayMaker.Actions.GetRandomChild>(OnChildPick)
+        ));
+
+        // Its checks of what a player has on (see CoopSave.OwnToolChecks)
+        _ownCreatureHooks.Add(CreateHook(
+            typeof(HutongGames.PlayMaker.Actions.CheckIfToolEquipped).GetProperty("IsTrue", flags)?.GetGetMethod(true),
+            new Func<Func<HutongGames.PlayMaker.Actions.CheckIfToolEquipped, bool>,
+                HutongGames.PlayMaker.Actions.CheckIfToolEquipped, bool>(OnToolCheck)
+        ));
+
+        // The largest of the ways to die, which the others call
+        _ownCreatureHooks.Add(CreateHook(
+            typeof(HealthManager).GetMethod(
+                nameof(HealthManager.Die), flags, null,
+                [
+                    typeof(float?), typeof(AttackTypes), typeof(NailElements), typeof(GameObject), typeof(bool),
+                    typeof(float), typeof(bool), typeof(bool)
+                ],
+                null
+            ),
+            new Action<Action<HealthManager, float?, AttackTypes, NailElements, GameObject, bool, float, bool, bool>,
+                HealthManager, float?, AttackTypes, NailElements, GameObject, bool, float, bool, bool>(OnOwnCreatureDie)
+        ));
+
+        // What it switches on of the room for a catch of a player (see CoopSave.OwnCatchThings)
+        _ownCreatureHooks.Add(CatchThingHook());
+
+        // Its look at its health (see CoopSave.OwnHealth), and its health given anew and healed (see
+        // CoopSave.OwnLosses)
+        _ownCreatureHooks.Add(OwnHealthHook());
+        RegisterOwnLossHooks();
+    }
+
+    /// <summary>
+    /// Hook for a state machine going to another state, which keeps the step of a creature that every game runs by
+    /// itself and, in the scene host's game, tells the members in the room of it. It is told as it is taken, before the
+    /// state starts, so that a step that the state takes at once is told after it.
+    /// </summary>
+    private void OnOwnCreatureStep(Action<Fsm, FsmState> orig, Fsm self, FsmState toState) {
+        var start = Diag.Start();
+        var from = self.ActiveStateName;
+        OnOwnCreatureStepTimed(orig, self, toState);
+        var ms = Diag.Ms(start);
+        if (ms >= Diag.SlowHookMs) {
+            Diag.Log(
+                $"slow step: {ms:F1} ms '{self.GameObject?.name}'/'{self.Name}' '{from}' -> '{toState?.Name}'"
+            );
+        }
+    }
+
+    private void OnOwnCreatureStepTimed(Action<Fsm, FsmState> orig, Fsm self, FsmState toState) {
+        // A switch to no state, which the game makes nothing of, is passed on as it is
+        if (OwnCreatures.Count == 0 || toState == null || self.FsmComponent is not { } machine || machine == null) {
+            orig(self, toState!);
+            return;
+        }
+
+        // A state machine that a state of the creature's runs as a part of that state (RunFSM), like the one with which
+        // a grab hurts and holds the player it grabbed, or the one with which a centipede digs under the ground to where
+        // it comes out, goes as the game has it in every game, as what that state does: its steps are none of the
+        // creature's, and its states none of the state machine that runs it, of which only the state that runs it and
+        // what it tells that state are steps. Taken as steps of the creature, they ended at once the grab that the game
+        // of the player grabbed leads, which then took the old steps of the scene host's over it and grabbed again, and
+        // the scene host's game, told them as steps of the grab, could take none, refused the second and held the grab
+        // for good: the creature went on away from the player it held in the air for 6.5 s, until it died (Luminary's
+        // log of 11-28, 16:38:57.610; USER "罪途这个会抓人的小怪有问题，抓人就给人带走了而且不放，然后在另一边显示也有问题")
+        if (self.Host != null) {
+            orig(self, toState);
+            return;
+        }
+
+        // The way of a catch of another player's that this game plays is one from outside the state machine, which
+        // it takes as it runs (see CoopSave.OwnCatches), and which stays marked as such through the switch
+        if (_othersCatchWay is { } othersCatch && othersCatch.Fsm == self && self.LastTransition == othersCatch.Way &&
+            Fsm.EventData != null) {
+            Fsm.EventData.SentByFsm = null;
+        }
+
+        // A living creature that a player's put-back would send back to where it started, while another player is in
+        // the room, stays as it is (see CoopSave.PutBack), here before the step is kept or told: passed on, the switch
+        // would be held later, after the scene host's game had told the others of a step that it never took, which
+        // would send their spiked flyer back to its start
+        if (KeepsCreatureInPlace(self, toState)) {
+            MachineSwitchToStateField?.SetValue(self, null);
+            return;
+        }
+
+        // A state machine that each game runs by itself for its own player, like the one that feels the player that the
+        // creature grabs, goes as the game has it, and no game tells another of its steps: what it tells the rest of
+        // the creature is as if something outside it told it (see ToldFromOutside). Taken as the scene host's step, the
+        // one of a game that follows the scene host's told the creature that it grabbed that game's player, who had
+        // been nowhere near it. A strike of this game's player that it feels may free another player whom the creature
+        // holds, whose game is told (see CoopSave.OwnStruckFree)
+        if (OwnCreatures.RunsInEachGame(machine)) {
+            TellStruckFree(machine, toState);
+            orig(self, toState);
+            return;
+        }
+
+        // A try of each player's at a moment of the fight, of which one success is everyone's: a miss here waits for
+        // the tries of the others (see CoopSave.OwnTries)
+        if (HoldsTry(self, toState)) {
+            return;
+        }
+
+        if (!OwnCreatures.Has(machine.gameObject) && HoldsPartLook(self, toState)) {
+            return;
+        }
+
+        // The end of a boss that takes the player's character, which each game plays on its own player from the state
+        // where it begins (see OwnCreatures.BeginsEachGamePart): nothing of it is told or taken from then on, and a
+        // player lying in their cocoon is stood up for it first (see EndFightOfFallenBoss)
+        if (OwnCreatures.BeginsEachGamePart(machine, toState.Name)) {
+            Logger.Info(
+                $"[Own creatures] '{OwnCreatures.PlaceOf(machine.gameObject)}' goes into '{toState.Name}' of " +
+                $"'{self.Name}', from which each game runs it by itself for its own player"
+            );
+            EndFightOfFallenBoss();
+            orig(self, toState);
+            return;
+        }
+
+        // A part of such a creature catches the local player whenever it touches them, as in a game of one (see
+        // CoopSave.OwnCatches). One that looks at a player takes its steps as the creature does, and the rest of them
+        // go as the game has them, with their own dice (see OwnCreatures)
+        if (!OwnCreatures.Has(machine.gameObject)) {
+            if (!TakesOwnSteps(machine)) {
+                EnterQuietOnTheWay(orig, self, toState);
+                return;
+            }
+        }
+
+        // On what is left of a way of its own that it goes through in a frame, it goes on only as a state finishes,
+        // into a state that it gets to only through the one it started from and that it was not in yet, and stays in
+        // a state with a way into the step of the scene host's, which takes it on from there (see PlayOnInAFrame;
+        // review of e1c2f4c: a state that went on at once could take it into the step itself, which it would then be
+        // set into once more, or round a way that comes back to where it started)
+        if (_playOn is { } playOn && playOn.Fsm == self && !PlaysOnInto(playOn, toState)) {
+            MachineSwitchToStateField?.SetValue(self, null);
+            return;
+        }
+
+        // The creature, or the part of it that takes its steps as it does
+        var creature = machine.gameObject;
+        var judgeBackHop = toState.Name == LastJudgeBackHop.Antic && LastJudgeBackHop.IsControl(self);
+
+        // What the checks of a move found in the game of the player whose thing set it off, as it goes out of the move
+        // (see CoopSave.OwnToolChecks)
+        ForgetToolChecks(self, toState);
+
+        // One that played a death that it comes back from has health again, and its next death is told again: a
+        // death of such a creature was told once, and the creature, back in the game that killed it, was killed there
+        // again with no word of it to the others
+        if (OwnCreatures.IsMarkedDead(creature) && creature.TryGetComponent<HealthManager>(out var lives) &&
+            HasHealthBack(lives)) {
+            OwnCreatures.MarkAlive(creature);
+            Logger.Info(
+                $"[Own creatures] '{OwnCreatures.PlaceOf(creature)}' has {lives.hp} health again in " +
+                $"'{toState.Name}' of '{self.Name}', after a death that it comes back from"
+            );
+        }
+
+        // In a move of another player's, which the game of that player leads (see CoopSave.OwnLedMoves)
+        if (_ledMoves.Count > 0 && HoldsInLedMove(self, toState)) {
+            MachineSwitchToStateField?.SetValue(self, null);
+            return;
+        }
+
+        // What it does to the body of the hero who extracts, kept off here in another player's extraction, as it goes
+        // on past it (see CoopSave.OwnExtracts), by a switch that the extraction lets through (review of 62fef77)
+        LetHeroMovesBackIn(self, toState);
+
+        // A combo that the creature starts as it feels this game's player, who cannot be hurt just now: the game goes
+        // into it and out of it again (see RefuseCatch). Any other catch of this game's player takes them, whomever
+        // the creature goes after (see CoopSave.OwnCatches)
+        if (CatchesLocalPlayer(self, toState, creature) &&
+            IsFeltCombo(self.ActiveState, self.LastTransition!.EventName, toState) &&
+            !HeroController.instance.CanTakeDamage()) {
+            RefuseCatch(self, creature, toState);
+            return;
+        }
+
+        // The way into a step of the scene host's, which plays as it came: nothing holds it back, and the step itself
+        // is that one, which nothing here keeps to be found again (see TakeOwnStep). On a way through the states
+        // between, the first state of the part that the step goes round in that it comes to is the step, where it goes
+        // on again as the scene host's did, as the states on the way may have moved it or rolled (see WalkInto)
+        if (OwnCreatures.PlaysSceneHostsStep(self)) {
+            var hostsStep = OwnCreatures.SceneHostsStep!.Value.State;
+            if (_wayInLoop != null && toState.Name != hostsStep) {
+                // A state on the way that sends it back where the way came through already, as the landing of a bug of
+                // the maggot water that touches nothing here does, is left by the way that leads on
+                if (toState.Name == _wayInFrom || _wayInStates.Contains(toState.Name)) {
+                    MachineSwitchToStateField?.SetValue(self, null);
+                    return;
+                }
+
+                if (_wayInLoop.Contains(toState.Name)) {
+                    toState = self.GetState(hostsStep);
+                }
+            }
+
+            var isTheStep = toState.Name == hostsStep;
+            List<FsmStateAction> keptOn = [];
+            if (isTheStep) {
+                OwnCreatures.SceneHostsStep = null;
+
+                // The step itself, which a creature got up into, plays as the game has it (see WalkInto)
+                _gettingUpFrom = null;
+                if (_wayInStep != null) {
+                    PutAtSceneHostsStep(self, _wayInStep, StaysWhereItIs(self, _wayInStep), checkLanding: true);
+                    if (_wayInStep.PartCount == OwnToldPart) {
+                        keptOn = PutSwitches(self, _wayInStep);
+                    }
+                }
+            } else if (_wayInLoop != null) {
+                _wayInStates.Add(toState.Name);
+            }
+
+            // The last of the scene host's latest steps that this game sets the creature onto plays as the game has it
+            // from the way into it on, but for the states that it is set through on the way there (see WalkInto)
+            if ((isTheStep || _wayInLoop == null) && _lastSteps.Contains(_wayInStep!)) {
+                _atLastStep.Add(self);
+            }
+
+            if (CombatSurvey.Enabled) FinishSurveyWait(self, "host_step");
+            _heldOwnSteps.Remove(self);
+            _ownWays.Remove(self);
+
+            // The step itself may be a leap at this game's player, which this game plays from there, but for one before
+            // the last of the steps that it goes through in a frame (see CatchesUpInAFrame), or a look at the silk of a
+            // player, whose game leads the move from it (see CoopSave.OwnSilkLooks), and never a talk, which each
+            // game's player has with the creature by themselves (see CoopSave.OwnTalks). A state on the way into it
+            // does what it does as it is entered, but on the way into the creature's fight, which may go through its
+            // talk, and to where it waits to be talked to, for a line of the talk or a prompt, which would take this
+            // game's player into a talk that the way leaves at once (review: a member who came in after the talk went
+            // through it on the way, and played every step after it by itself)
+            if (isTheStep) {
+                if (!CatchesUpInAFrame(self, toState)) {
+                    StartsOwnLeap(machine, toState);
+                }
+
+                try {
+                    FollowsSilkLookAsTold(machine, toState, _wayInStep!, _stepsHost);
+                    EnterOwnState(orig, self, toState);
+                } finally {
+                    LetPutBack(keptOn, true);
+                }
+
+                return;
+            }
+
+            var muted = _waySkipsTalk && Entity.Talks.Runs(toState) ? MuteTalk(toState) : null;
+
+            // The rest of a creature that gets up on the way does not look where the players are as it is entered: it
+            // gets up there by what it finds itself, the save among it, or by a word from outside, never by where this
+            // game has the players (see WalkInto)
+            if (toState == _gettingUpFrom) {
+                muted ??= [];
+                foreach (var action in toState.Actions) {
+                    if (action.Enabled && LooksWherePlayersAre(action)) {
+                        action.Enabled = false;
+                        muted.Add(action);
+                    }
+                }
+            }
+
+            try {
+                EnterOwnState(orig, self, toState);
+            } finally {
+                if (muted != null) {
+                    foreach (var action in muted) {
+                        action.Enabled = true;
+                    }
+                }
+            }
+
+            return;
+        }
+
+        // The rest of a way into a step of the scene host's through a state between that does its part over a while
+        // and then finishes into the step, like the move of a blade of the boss at the end of the second act to where
+        // it strikes from: the step plays as it came, as on the way into a step (see OnOwnCreature). It waited for the
+        // step once more, which had come already, hung where it had moved to for 2.3 s, and was then set straight back
+        // into its hand, having struck nothing (the user's log of 11-21, 21:52:01.581). What the step looks at the
+        // player it goes after for, like a mark that it puts where they are, looks where the scene host's game had
+        // them, as there (see SeeTargetAsTold)
+        if (_waysThrough.Count > 0 && _waysThrough.Remove(self, out var through) &&
+            toState.Name == through.StateName && !HoldsAPlayer(creature)) {
+            Logger.Info(
+                $"[Own creatures] '{OwnCreatures.PlaceOf(creature)}' gets from '{self.ActiveStateName}' to " +
+                $"'{toState.Name}' of '{self.Name}', the step of the scene host's that it went on its way into"
+            );
+            if (CombatSurvey.Enabled) FinishSurveyWait(self, "host_step");
+            _heldOwnSteps.Remove(self);
+            _ownWays.Remove(self);
+            ReachKeptStep(self, toState.Name);
+            _ownSteps.Remove(self);
+            PutAtSceneHostsStep(self, through, StaysWhereItIs(self, through), checkLanding: true);
+            StartsOwnLeap(machine, toState);
+            FollowsSilkLookAsTold(machine, toState, through, _stepsHost);
+            SeeTargetAsTold(self, through);
+            try {
+                EnterOwnState(orig, self, toState);
+            } finally {
+                OwnCreatures.SeeTargetHere();
+            }
+
+            return;
+        }
+
+        // The start of a state machine, as its object is switched on or made, which what does so does in every game: it
+        // starts here at once, and no game tells another of it. What switched it on runs as it starts, and so it waited
+        // for the scene host's word of the start, as of a step that another state machine told it, and started by
+        // itself the next frame, as the game has it, to be put by that word, a moment after, where it was there and as
+        // fast as it went before it was sent on its way: the shield that a boss throws flew off the way of its last
+        // flight, and the boss, which comes out where the shield is, 16.4 from where it came out there (the user's log
+        // of 11-29, 20:44:12.880)
+        if (self.LastTransition == null && self.ActiveState == toState) {
+            _statesBehind.Remove(self);
+            SharedDice.RollByName(creature, OwnCreatures.RollName(creature));
+            EnterOwnState(orig, self, toState);
+            return;
+        }
+
+        // A step that goes by where the players are or by a count that each game keeps for itself, or that another
+        // state machine told it, is the scene host's, but for one that ends a run at the player it goes after or that
+        // the state takes by what the creature does itself (see EndsRun, GoesOnByItself): it waits for that, which has
+        // mostly come already, as this game is a moment behind. So is a step into a state that tells a part of the room
+        // which it picks by where a player is, after which the scene host's game tells which part it picked (see
+        // CoopSave.OwnPicks), and one into a state that puts something where the player it goes after is, like the mark
+        // that it aims at, which goes where the scene host's game had the player as it starts the step here (see
+        // PlacesByPlayer). The switch that the game was to make is let go of, as the game tries it again at once until
+        // it is made. A leap at this game's player is this game's to play, to its end (see CoopSave.OwnCatches), and so
+        // is a talk, at the end of which it waits for the scene host's to come as far, and so is a step before the
+        // fight into a state whose steps of the scene host's this game lets go of, which nothing comes to wait for (see
+        // CoopSave.OwnTalks). So is what a strike of this game's player sets off as it is made, as in a game of one: a
+        // wound, a block or a tink, a touch of it that a state machine of the creature feels itself, and what they tell
+        // the other state machines of the creature at once, though not where a state that it went into chooses its way
+        // on by where the players are or by a count, which stays the scene host's. The scene host's game is told of the
+        // strike as it was taken here, and its creature answers it as the game does, which every other game takes as a
+        // step of the scene host's (USER 11-17 "如果这个会有反馈，我这边应该先演，然后通知房主，让房主那边的也触发这个弹
+        // 开", "本地化就是为了让自己的怪是活的，可以触发各种反应"; a blade of the boss at the end of the second act that the
+        // player tinked did nothing, as it went by where the players are, until the scene host's step came). So is what
+        // something outside the creature tells it here, like a part of the room that this game's player came into,
+        // which the scene host's game is told of and plays too (see CoopSave.OwnTells)
+        //
+        // Nor is anything of a creature that dances to a machine of the room that every game runs to a beat of its own:
+        // each game's goes by that game's dance (see CoopSave.BeatMachines)
+        var dances = DancesTo(creature) != null;
+        var goesByPlayers = false;
+        var waitedFor = !dances && IsWaitedFor(self, out goesByPlayers);
+        var teller = Fsm.EventData?.SentByFsm;
+
+        // The end of a run at the player it goes after, as it gets past them or near enough, and a way on that the
+        // state takes by what the creature does itself, as it turns at a point of its own patrol or at a wall, which
+        // each game takes by itself (see EndsRun, GoesOnByItself). Not once a way of the state waits for the scene
+        // host's step: that game may have taken it, as the players stood there (review of 26d9231). The way is the
+        // transition that the state machine takes now, out of its state: one that it is set into goes by none, and the
+        // last one that it took then is of another state (review of 26d9231)
+        var current = self.ActiveState;
+        var way = (teller == null || teller == self) && current != null &&
+                  self.LastTransition is { } last && last.ToState == toState.Name &&
+                  (Array.IndexOf(current.Transitions, last) >= 0 || Array.IndexOf(self.GlobalTransitions, last) >= 0)
+            ? last.EventName
+            : null;
+        var endsRun = waitedFor && way != null && EndsRun(self, way);
+        var checksItself = waitedFor && !endsRun && way != null &&
+                           !(_heldOwnSteps.TryGetValue(self, out var heldIn) && heldIn == current!.Name);
+        var byItself = checksItself && GoesOnByItself(current!, way!);
+
+        // Out of a check of a blow that the creature repeats by itself, the scene host's step is the one where it came
+        // here before the check and goes the other way: it is taken at once, as one that a held state machine kept (see
+        // UpdateKeptSteps)
+        var otherwise = GoesOtherwiseThere(self, toState.Name);
+
+        // What a machine of the room that every game runs to a beat of its own tells it, each game's machine tells its
+        // own creature: it goes at once, and no other game is told (see CoopSave.BeatMachines)
+        var byBeat = ToldByBeatMachine(self, toState);
+
+        // Its wave calls it out here, as each game's wave does its own: it comes out at once, in every game as that
+        // game's wave calls it. It waited for the scene host's step, which had mostly come already and was let go of,
+        // as the creature was not out here yet (see ComesOutAsThere): the sentry that drops in hung at the top, seen
+        // by nobody, until the scene host's had long landed (USER 11-29 "比较大一只的二伤精英怪是从天而降的，我看不到
+        // 降下来的过程，直接到地上了": 37 of the 395 calls of that log waited longer than 0.2 s, up to 2 s)
+        var byWave = ArenaCoop.IsCallingWaveOut &&
+                     self.LastTransition is { EventName: ArenaCoop.WaveStartEvent } called &&
+                     called.ToState == toState.Name;
+
+        // A touch of this game's player that the state machine felt itself (see CoopSave.OwnTells): a strike of theirs
+        // goes to the others as the touch that it was, which they replay, and nothing more (review of fab59c0). So does
+        // a blow of theirs that a state machine of their own makes, like their harpoon, in a step of which it lands
+        var felt = FeltByLocalPlayer(self, toState, creature);
+        var setOffByStrike = CoopHits.IsMakingLocalStrike && (teller != self || felt);
+
+        // A step of its death, which every game's creature takes as it dies there: it goes at once, whatever killed it
+        // (see OnOwnCreatureDie). A blow of another player that comes as its death plays here already, like the one by
+        // which it died in their game too, before that game had the word of this one's death, does not begin it anew
+        // (both logs of 11-29, 21:09:37.799 and 20:05:49.339)
+        var dies = IsStepOfDeath(self, creature);
+        void SurveyDecision(string outcome, bool? hitWay) {
+            CombatSurvey.Decision(self, toState, outcome, dances ? null : waitedFor,
+                waitedFor && way != null ? endsRun : null, checksItself ? byItself : null, byBeat, byWave,
+                setOffByStrike ? true : hitWay);
+        }
+
+        if (dies && CoopHits.ReplayFoundNoHealth &&
+            Array.IndexOf(self.GlobalTransitions, self.LastTransition) >= 0) {
+            if (CombatSurvey.Enabled) SurveyDecision("suppressed", null);
+            MachineSwitchToStateField?.SetValue(self, null);
+            Logger.Info(
+                $"[Own creatures] '{OwnCreatures.PlaceOf(creature)}' dies in '{self.ActiveStateName}' of " +
+                $"'{self.Name}' here already, and blow {CoopHits.ReplayedStrikeNumber} of the player " +
+                $"{CoopHits.ReplayedStriker} does not take it to '{toState.Name}' again"
+            );
+            return;
+        }
+
+        var setOffHere = !dies && !dances && !byBeat && !LeadsMove(self) &&
+                         !CatchesLocalPlayer(self, toState, creature) &&
+                         (ToldFromOutside(self, toState, creature) &&
+                          !(CoopHits.IsMakingLocalStrike && CoopHits.IsLocalPlayers(teller)) ||
+                          felt && !CoopHits.IsMakingLocalStrike);
+        var follows = OwnCreatures.FollowsSceneHost(creature);
+        var picks = PicksAPart(toState, out var picksByPlayer);
+        var places = PlacesByPlayer(toState);
+
+        // A blow of another player whose steps there it took as they came does not set it off (see
+        // CoopSave.OwnBlowSteps)
+        if (follows && !dies && TookBlowAsThere(self)) {
+            if (CombatSurvey.Enabled) SurveyDecision("suppressed", null);
+            MachineSwitchToStateField?.SetValue(self, null);
+            Logger.Info(
+                $"[Own creatures] '{OwnCreatures.PlaceOf(creature)}' is not set off from '{self.ActiveStateName}' to " +
+                $"'{toState.Name}' of '{self.Name}' by blow {CoopHits.ReplayedStrikeNumber} of the player " +
+                $"{CoopHits.ReplayedStriker}, whose steps in the scene host's game it took already"
+            );
+            return;
+        }
+
+        // A move that a thing of this game's player sets off, which a state machine of theirs, or one that each game
+        // runs by itself for its own player, tells it of, finds what they have on here, which every other game is told
+        // (see CoopSave.OwnToolChecks)
+        var byLocalThing = setOffHere && ToldByLocalPlayer();
+        if (byLocalThing) {
+            _toolChecks.Remove(self);
+        }
+
+        // A tell from outside that the scene host's game played at the word of another game a moment before, which
+        // every game had, is played once, but one that only this game has of its player (see ToldByLocalPlayer). So is
+        // one whose step of the scene host's came here a moment before
+        if (setOffHere && !byLocalThing &&
+            (IsSceneHost?.Invoke() == true && TellTakenAlready(self, self.LastTransition!.EventName, false) ||
+             follows && !felt && ToldAsThereAlready(self, self.LastTransition!.EventName))) {
+            if (CombatSurvey.Enabled) SurveyDecision("suppressed", null);
+            MachineSwitchToStateField?.SetValue(self, null);
+            Logger.Info(
+                $"[Own creatures] '{OwnCreatures.PlaceOf(creature)}' is told to go from '{self.ActiveStateName}' to " +
+                $"'{toState.Name}' of '{self.Name}' here, which it was told at the word of another game a moment before"
+            );
+            return;
+        }
+
+        // A way that a hurt of a player takes it plays at once where it is. A game that follows the scene host's tells
+        // that game of a hurt of its own player, and plays the rest of the move by itself, as it does at the word of
+        // another game (see CoopSave.OwnHits)
+        var hit = IsHitWay(self, toState, creature);
+        if (hit && _takingHit != self && follows) {
+            TellOwnHit(machine, toState, OwnHitPart);
+            StartOwnHit(self, self.ActiveState);
+        }
+
+        if (follows && !dies && !dances && !PlaysOwnLeap(machine, toState) &&
+            !GoesByItselfBeforeFight(self, toState) &&
+            (judgeBackHop && PlayerTargetRegistry.GetTrackedPlayers().Count == 2 || WaitsAfterOwnTalk(self) ||
+                (waitedFor && !endsRun && !byItself && !byBeat && !byWave || otherwise || places) &&
+                !setOffByStrike && !setOffHere || picks)) {
+            if (CombatSurvey.Enabled) SurveyDecision("held", hit);
+            MachineSwitchToStateField?.SetValue(self, null);
+            _ownWays.Remove(self);
+            if (!_heldOwnSteps.TryGetValue(self, out var waits) || waits != self.ActiveStateName) {
+                _heldOwnSteps[self] = self.ActiveStateName;
+                if (CombatSurvey.Enabled && (goesByPlayers || picksByPlayer || places)) SurveyWaitDecision(self, true);
+                var still = HoldStillAtCheck(self)
+                    ? $", held still at a speed of {_heldStill[self].Speed.x:F1}, {_heldStill[self].Speed.y:F1}"
+                    : "";
+                Logger.Info(
+                    $"[Own creatures] '{OwnCreatures.PlaceOf(creature)}' would go from '{self.ActiveStateName}' to " +
+                    $"'{toState.Name}' of '{self.Name}' here, and waits for the scene host's step{still}"
+                );
+            }
+
+            return;
+        }
+
+        if (CombatSurvey.Enabled) {
+            SurveyDecision("passed", hit);
+            if (follows && (goesByPlayers || picksByPlayer || places)) SurveyWaitDecision(self, false);
+        }
+        if (endsRun && follows) {
+            Logger.Info(
+                $"[Own creatures] '{OwnCreatures.PlaceOf(creature)}' ends its run at the player it goes after here, " +
+                $"and goes from '{self.ActiveStateName}' to '{toState.Name}' of '{self.Name}' by '{way}' by itself"
+            );
+        } else if (byItself && follows) {
+            Logger.Info(
+                $"[Own creatures] '{OwnCreatures.PlaceOf(creature)}' goes from '{self.ActiveStateName}' to " +
+                $"'{toState.Name}' of '{self.Name}' by '{way}' here by itself, by what it does itself"
+            );
+        } else if (byBeat && follows) {
+            Logger.Info(
+                $"[Own creatures] '{OwnCreatures.PlaceOf(creature)}' goes from '{self.ActiveStateName}' to " +
+                $"'{toState.Name}' of '{self.Name}' by '{self.LastTransition!.EventName}', as '{teller!.Name}' of " +
+                $"'{teller.GameObject.name}' tells it here to its own beat"
+            );
+        } else if (waitedFor && byWave && follows) {
+            Logger.Info(
+                $"[Own creatures] '{OwnCreatures.PlaceOf(creature)}' goes from '{self.ActiveStateName}' to " +
+                $"'{toState.Name}' of '{self.Name}', as its wave calls it out here"
+            );
+        }
+
+        // What a thing of this game's player sets off, it answers at them, as a blow of theirs, from the step on (see
+        // CoopSave.OwnTells)
+        if (judgeBackHop && !follows && IsSceneHost?.Invoke() == true) {
+            toState = LastJudgeBackHop.TryPrepare(self, AimedAtHere(creature)) ?? toState;
+        }
+
+        var kind = new StepKind(waitedFor, hit, picks, places, byBeat, setOffHere, byLocalThing);
+        if (byLocalThing && HeroController.SilentInstance is { } player) {
+            TakeStepAt(player.gameObject, orig, machine, toState, kind);
+        } else {
+            TakeStepHere(orig, machine, toState, kind);
+        }
+    }
+
+    /// <summary>
+    /// What a step of a creature that every game runs by itself is, as this game takes it (see
+    /// <see cref="OnOwnCreatureStep"/>).
+    /// </summary>
+    /// <param name="WaitedFor">Whether the others wait for the scene host's step out of the state it is in.</param>
+    /// <param name="Hit">Whether it is a way that a hurt of a player takes it.</param>
+    /// <param name="Picks">Whether the state picks a part of the room by where a player is.</param>
+    /// <param name="Places">Whether the state puts something where the player it goes after is.</param>
+    /// <param name="ByBeat">Whether a machine of the room that every game runs to its own beat told it.</param>
+    /// <param name="SetOffHere">Whether something outside it told it here, or it felt this game's player.</param>
+    /// <param name="ByLocalThing">Whether what told it is of this game's player.</param>
+    private readonly record struct StepKind(
+        bool WaitedFor,
+        bool Hit,
+        bool Picks,
+        bool Places,
+        bool ByBeat,
+        bool SetOffHere,
+        bool ByLocalThing
+    );
+
+    /// <summary>
+    /// Takes a step of a creature that every game runs by itself (see <see cref="TakeStepHere"/>) as an answer to a
+    /// player (see GamePatcher.AnswerWound).
+    /// </summary>
+    private void TakeStepAt(
+        GameObject player,
+        Action<Fsm, FsmState> orig,
+        PlayMakerFSM machine,
+        FsmState toState,
+        StepKind kind
+    ) {
+        GamePatcher.AnswerWound(machine.gameObject, player, () => TakeStepHere(orig, machine, toState, kind));
+    }
+
+    /// <summary>
+    /// Takes a step of a creature that every game runs by itself as this game has it (see
+    /// <see cref="OnOwnCreatureStep"/>): keeps it to be found again as the scene host's game tells it, tells the others
+    /// what they are to know of it, and plays it.
+    /// </summary>
+    private void TakeStepHere(Action<Fsm, FsmState> orig, PlayMakerFSM machine, FsmState toState, StepKind kind) {
+        var self = machine.Fsm;
+
+        // A state on what is left of a way of its own that it goes through in a frame is on a way that the scene
+        // host's did not go: it is kept as no step of its own for a step of that game to find later, nor does it reach
+        // a step kept or the last step that it is set onto (see PlayOnInAFrame; review of e1c2f4c: a later step of the
+        // scene host's into the same state would be taken for it and go by, with the rolls counted twice)
+        if (_playOn?.Fsm == self) {
+            EnterOwnState(orig, self, toState);
+            return;
+        }
+
+        var creature = machine.gameObject;
+        var teller = Fsm.EventData?.SentByFsm;
+        var (waitedFor, hit, picks, places, byBeat, setOffHere, byLocalThing) = kind;
+
+        // A step that a blow sets off here, of this game's player or another's as it comes, and the steps that its
+        // state machine takes from there by itself, come at another moment of its way than in the scene host's game,
+        // after other rolls: the scene host's are found among them by their states (see TakeOwnStep)
+        _heldOwnSteps.Remove(self);
+        var struck = CoopHits.IsMakingLocalStrike || CoopHits.IsReplayingPartnersStrike;
+        if (struck || setOffHere) {
+            _ownWays.Add(self);
+        }
+
+        if (setOffHere && OwnCreatures.FollowsSceneHost(creature)) {
+            TellOwnTell(machine, toState);
+        }
+
+        // A blow of this game's player sets it off on a way of its own here a round trip before the scene host's game
+        // has the blow: the steps that that game took before go by (see AwaitsLocalBlow), and so do the steps of the
+        // scene host's that it kept to get to by itself (review of a0d1558). Only where that game tells its answer,
+        // which a part tells only of the steps that the others wait for, that pick or that put something where the
+        // player is (see below): one that a part takes by itself, like a tink, waits for no answer (review of 45dad32)
+        if (CoopHits.IsMakingLocalStrike && OwnCreatures.FollowsSceneHost(creature) &&
+            (!OwnCreatures.IsPart(creature) || waitedFor || picks || places)) {
+            var strike = CoopHits.LocalStrikeNumber;
+            var into = _awaitedBlows.TryGetValue(self, out var armed) && armed.Strike == strike
+                ? armed.Into
+                : toState.Name;
+            _awaitedBlows[self] = (Time.unscaledTime + LocalBlowAnswerWait, strike, into);
+            _diagAwaitedSince[self] = Time.unscaledTime;
+            Diag.Log(
+                $"blow awaits host: '{creature.name}'/'{self.Name}' -> '{toState.Name}' strike={strike} " +
+                $"hero='{Diag.HeroClip()}'"
+            );
+            _keptOwnSteps.Remove(self);
+        }
+
+        SharedDice.RollByName(creature, OwnCreatures.RollName(creature));
+        if (TrySkipSearchStep(self, toState, kind, teller, struck)) {
+            EnterOwnState(orig, self, toState);
+            TakeEarlyCatch(self, toState);
+            TakeEarlyHit(self, toState);
+            return;
+        }
+
+        var target = OwnCreatures.TargetThere is { } told && told.Creature == creature
+            ? told.There
+            : AimedAtHere(creature);
+        var step = new OwnStep(
+            toState.Name, SharedDice.RollCounts(creature), creature.transform.position, creature.transform.localScale.x,
+            target != null ? target.transform.position.x - creature.transform.position.x : 0f, _ownWays.Contains(self),
+            Time.unscaledTime, self.ActiveStateName,
+            HasLookAtPlayers(toState) || self.ActiveState is { } fromState && HasLookAtPlayers(fromState)
+        );
+        if (!_ownSteps.TryGetValue(self, out var steps)) {
+            steps = [];
+            _ownSteps[self] = steps;
+        }
+
+        steps.Add(step);
+        CreatureStepOrder.PruneLocalSteps(steps, step.At, static step => step.At);
+
+        // A step of the scene host's that it was to get to by itself, which it gets to now (see KeepOwnStep): that step
+        // answers this one and the steps before it, which a later step of the scene host's to the same state is not
+        // to be taken for (see TakeOwnStep; review of 26d9231). A move that looks at a player, or follows a state
+        // that did, starts facing as there. It sees the target where that game had them (see SeeTargetAsTold): the fat
+        // fly, at whose feet the player stood, turned to one side of itself in each game and rolled off that way, and
+        // was put back 11.1 at its next move (the user's log of 11-29, 20:15:36.375; USER 11-25 "看人的部分听房主")
+        var kept = ReachKeptStep(self, toState.Name);
+        if (kept != null) {
+            steps.Clear();
+            if (!SharedDice.SameRollsOf(self, step.Counts, kept.Amounts)) {
+                SharedDice.SetRollCountsOf(creature, self, kept.Amounts);
+            }
+
+            TakeLooksAsTold(self, kept);
+            if (step.Looks && MovesAt(self, kept) && !TurnsByItself(creature, kept) &&
+                !Mathf.Approximately(creature.transform.localScale.x, kept.Values[2])) {
+                Logger.Info(
+                    $"[Own creatures] '{OwnCreatures.PlaceOf(creature)}' gets to '{toState.Name}' of '{self.Name}' by " +
+                    "itself and faces as the scene host's did"
+                );
+                var turned = creature.transform.localScale;
+                turned.x = kept.Values[2];
+                creature.transform.localScale = turned;
+            }
+        }
+
+        // Where this game decides whom it goes after, it goes after the player it caught through the catch (see
+        // GamePatcher.GoAfterGrabbed), and the player whose blow it strikes back at through the strike back (see
+        // CoopSave.OwnStrikeBacks), which the step tells every game: the move is that player's
+        if (!OwnCreatures.FollowsSceneHost(creature) && HeroController.SilentInstance is { } hero) {
+            if (CatchesLocalPlayer(self, toState, creature)) {
+                GamePatcher.GoAfterGrabbed(creature, hero.gameObject, self, MoveOf(self, toState));
+            } else if (StrikesBackAtLocalBlow(self, toState)) {
+                GamePatcher.GoAfterStriker(creature, hero.gameObject, self, MoveOf(self, toState));
+            }
+        }
+
+        // The way that a hurt of a player takes it is told as the hurt, which every other game plays where its own
+        // creature is (see CoopSave.OwnHits)
+        if (IsSceneHost?.Invoke() == true && hit) {
+            TellOwnHit(machine, toState, OwnHostHitPart);
+        }
+
+        // A part tells only the steps that the others wait for, which it took by where the players are, by a count or
+        // as it was told, or into a state that picks a part of the room or puts something where the player is: the
+        // rest of them the others take by themselves, and a part steps on many times in each move. One that a blow set
+        // off is told as such, of another player, with whose it was, or of this game's own, and so is one of a strike
+        // back at a blow of another player that this game takes at the word of their game (see MovesAt). One that
+        // dances tells none but those that a blow sets off and those of its death (see CoopSave.BeatMachines)
+        var dances = DancesTo(creature) != null;
+        if (IsSceneHost?.Invoke() == true && !hit &&
+            (!OwnCreatures.IsPart(creature) || waitedFor || picks || places) &&
+            (!dances || struck || CoopHits.TakesAnothersBlow || _dyingOfBlow != null || DyingOf(creature) != null)) {
+            Logger.Info(
+                $"[Own creatures] '{OwnCreatures.PlaceOf(creature)}' goes from '{self.ActiveStateName}' to " +
+                $"'{toState.Name}' of '{self.Name}'" + (struck ? " at a blow" : "") +
+                $" after {step.Counts.Count / 2} kinds of rolls, as the members in the room are told"
+            );
+            // With the children that it picks at random in the state, which the others pick as the step comes (see
+            // CoopSave.OwnPicks), and with what another state machine that told it to go on set on it there, which
+            // the others take with the step: the nest that drops a worm sets on it which nest it is, which it comes
+            // out of, and in a game that follows, whose nest had picked another worm of the pool or none, the worm
+            // came out of a nest it went out of before, or none (review of 5670703). So goes what told it in the game
+            // of another player set on it there (see _toldOnWord)
+            PickChildren(self, toState);
+            var setOnIt = (_toldOnWord ?? (teller != null && teller != self
+                ? ToldValues.SetBy(teller, creature, machine)
+                : [])).ToList();
+            _toldOnWord = null;
+
+            // With what the rounds before that it stands for worked with
+            _silentSearches.Remove(self, out var search);
+            var rounds = search == null ? RoundsBefore(self, toState) : [];
+            foreach (var before in rounds) {
+                setOnIt.AddRange(before.SetOnIt.Concat(before.Left is { } left ? WorkedWith(left) : []));
+            }
+
+            if (search != null) {
+                setOnIt.AddRange(search.Worked);
+            }
+
+            var update = OwnCreatureUpdate(machine, step, setOnIt, waitedFor);
+            update.PartnerKey = self.ActiveStateName ?? "";
+
+            // A step of a death that another game told is the answer to the blow that it died of there
+            var othersBlow = CoopHits.IsReplayingPartnersStrike
+                ? (CoopHits.ReplayedStriker, CoopHits.ReplayedStrikeNumber)
+                : _dyingOfBlow;
+            if (othersBlow is var (striker, strike)) {
+                update.PartCount = OwnStruckPart;
+                update.Key = striker;
+                update.Sequence = strike;
+            } else {
+                if (struck || CoopHits.TakesAnothersBlow) {
+                    update.PartCount = OwnHostStruckPart;
+
+                    // The number of the blow of this game's player, by which every game knows the steps at one blow
+                    // (see CoopSave.OwnBlowSteps)
+                    if (CoopHits.IsMakingLocalStrike) {
+                        update.Key = CoopHits.LocalStrikeNumber;
+                    }
+                }
+
+                // A look at the silk of another player, whose game leads the move from it under this number (see
+                // CoopSave.OwnSilkLooks)
+                update.Sequence = StartsOthersSilkLook(self, toState, creature);
+            }
+
+            // What the checks of what the player has on in a move that a thing of this game's player sets off find
+            // here (see CoopSave.OwnToolChecks)
+            if (byLocalThing) {
+                update.Names = ToolChecksOf(self, toState);
+            }
+
+            // In a death that this game tells, after the word of it (see OnOwnCreatureDie)
+            if (DyingOf(creature) is { } dying && _dying[dying] is { } inDeath) {
+                inDeath.Add(
+                    (update, HandedInDeath(self) && Array.IndexOf(self.GlobalTransitions, self.LastTransition) >= 0)
+                );
+            } else if (update is { PartCount: 0, Sequence: 0 }) {
+                TellInARow(self, toState, setOnIt, update, rounds);
+            } else {
+                SendToRoomMembers(update);
+            }
+        }
+
+        // The state of the last of the scene host's latest steps of a state machine that this game sets the creature
+        // onto, which it gets to by itself on the way, plays as the game has it, and the step, if it is still to
+        // come, finds it there (review of 4362d0d: the last step kept, got to by itself as the one before it
+        // finished at once, made no sound)
+        if (_lastSteps.Count > 0 && IsLastStepState(self, toState)) {
+            _atLastStep.Add(self);
+        }
+
+        // What the machine of the room that every game runs to its own beat tells it out of a blow, like the fall of a
+        // stunned dancer, and what another creature tells it out of a blow on that one, like the surprise of the other
+        // dancer, look where the one who struck stood as the blow landed, in every game where it plays at once (see
+        // GamePatcher.WoundLookOf; USER 11-29 "被打晕的时候顺带发来打晕boss的那个人那时候的位置，然后根据这个位置晕或者死掉或者被
+        // 吓到")
+        var lookAt = byBeat ? GamePatcher.WoundLookOf(creature)
+            : (setOffHere || dances) && teller?.GameObject is { } tellerObject &&
+              OwnCreatures.Owning(tellerObject) is { } telling && telling != creature
+                ? GamePatcher.WoundLookOf(telling)
+                : null;
+        var outer = OwnCreatures.TargetSeen;
+        if (lookAt is { } there) {
+            OwnCreatures.SeeTargetThere(creature, there);
+        } else if (kept != null) {
+            SeeTargetAsTold(self, kept);
+        }
+
+        try {
+            EnterOwnState(orig, self, toState);
+        } finally {
+            if (lookAt != null || kept != null) {
+                OwnCreatures.SeeTargetHere(outer);
+            }
+        }
+
+        TakeEarlyCatch(self, toState);
+        TakeEarlyHit(self, toState);
+    }
+
+    /// <summary>
+    /// The steps told in a row (see <see cref="_toldInARow"/>) that a step of the same state machine into a state
+    /// stands for, as it searches for a place and goes round in a loop within one frame: those of the rounds between
+    /// the first and the one that starts with it. A search does nothing but try one place after another, up to 50 in a
+    /// frame, the last of which is the one it goes on with: the grasshoppers of the clover woods that come out of their
+    /// leaps told 260 steps at once so, which came to the user's game 0.3 to 0.9 s late, as that much does, and they
+    /// slashed up to 1.5 s later there (both logs of 11-29, 19:55:56). The first round is told as it goes, and so is
+    /// the one that it is in, whose step into the state has as many rolls as there and what the states of the rounds
+    /// between worked with. Not a loop that does something in each round, like the white stag's, which throws a pair of
+    /// sickles in each.
+    /// </summary>
+    private List<(FsmState? Left, FsmState State, List<string> SetOnIt, int WordsBefore)> RoundsBefore(
+        Fsm fsm,
+        FsmState state
+    ) {
+        if (_toldInARowOf != (fsm, Time.frameCount, _netClient.UpdateManager.CoopEventOrder)) {
+            _toldInARow.Clear();
+        }
+
+        var first = _toldInARow.FindIndex(told => told.State == state);
+        var second = first < 0 ? -1 : _toldInARow.FindIndex(first + 1, told => told.State == state);
+        if (second < 0) {
+            return [];
+        }
+
+        var rounds = _toldInARow.GetRange(second, _toldInARow.Count - second);
+        return rounds.TrueForAll(told => Searches(told.State)) ? rounds : [];
+    }
+
+    /// <summary>
+    /// Whether a state does nothing but search for a place, or pick another, for what comes after it, found once for
+    /// each state: one that is gone through again leaves nothing of the time before.
+    /// </summary>
+    private bool Searches(FsmState state) {
+        if (!_searches.TryGetValue(state, out var searches)) {
+            searches = state.Actions.All(
+                action => !action.Enabled || SearchActionTypes.Contains(action.GetType().Name) ||
+                          action is HutongGames.PlayMaker.Actions.SendEvent {
+                              eventTarget.target: FsmEventTarget.EventTarget.Self
+                          }
+            );
+            _searches[state] = searches;
+        }
+
+        return searches;
+    }
+
+    /// <summary>
+    /// Tells the members in the room a step of a state machine, rather than the steps of the rounds before that it
+    /// stands for (see <see cref="RoundsBefore"/>), of those that have not gone out yet.
+    /// </summary>
+    private void TellInARow(
+        Fsm fsm,
+        FsmState state,
+        List<string> setOnIt,
+        CoopSaveUpdate update,
+        List<(FsmState? Left, FsmState State, List<string> SetOnIt, int WordsBefore)> rounds
+    ) {
+        var updates = _netClient.UpdateManager;
+        if (rounds.Count > 0 &&
+            updates.TryTakeBackCoopSaveUpdates(updates.CoopSaveUpdatesSet - rounds[0].WordsBefore, _toldInARowOf.Order)) {
+            Logger.Info(
+                $"[Own creatures] '{update.ObjectPath}' goes round to '{state.Name}' of '{fsm.Name}' once more in " +
+                $"this frame, as it searches: the {rounds.Count} step(s) of the round before are not told"
+            );
+            _toldInARow.RemoveRange(_toldInARow.Count - rounds.Count, rounds.Count);
+        }
+
+        _toldInARow.Add((fsm.ActiveState, state, setOnIt, updates.CoopSaveUpdatesSet));
+        SendToRoomMembers(update);
+        _toldInARowOf = (fsm, Time.frameCount, updates.CoopEventOrder);
+    }
+
+    /// <summary>
+    /// Hook for the death of a creature, which tells the members in the room that a creature that every game runs by
+    /// itself died here, and where, unless it died as another game told. Its health goes the same way in every game (see
+    /// CoopHits.Losses), so that the last blow kills it in each as it comes there, which the game of the player who
+    /// struck it tells, or the scene host's, and this one not, as it plays a blow of another player. Where the blows of
+    /// two players cross on their way, it may die here of one of theirs that it lived through there, and their game has
+    /// it die of this player's as that comes.
+    ///
+    /// One whose own state machines play its death, like a boss, that has no health left here by what another game told,
+    /// in a game that follows the scene host's, plays it as that game does, at the word of it, like its stuns and falls
+    /// (USER 11-30 "包括倒地，眩晕之类的根据当时那个玩家位置倒的也还是让房主传过来"): the steps that it took there before are still
+    /// on their way here, and would take it out of its death again. The map seller, beaten in the scene host's game,
+    /// where she fell and came back by herself, was told dead there by a member's game that took the blow late after a
+    /// stall of the network, and fell once more (the user's log of 11-21, 21:41:49). One that looks at its health by
+    /// itself goes by the scene host's word that its health came to none (review of a0d1558: no game told it where a
+    /// member's blow emptied it, and in theirs the boss at the end of the second act went on in its phase for good).
+    ///
+    /// The word of the death alone has it die in the other games: what the game hands its state machines as it has it
+    /// die (see DeathEvents), it hands them there too, as it dies there, and no step of it is told (USER 11-30
+    /// "房主为啥还要发死亡步骤"). What they went on to within it is told after the word of a death that they play, and
+    /// not at all of one for good. Told as they were taken, before the word of the death, they put the creature into
+    /// its death there ahead of it: it was played twice, 35 of the 226 times of the user's log of 11-29, and a mosquito
+    /// of the swamp, which that state marks dead, was dead already as the word of its death came: it left no corpse
+    /// that blows up, and its wave still counted it, so that no wave after it started by itself in the user's game, and
+    /// the trap that swings in one of them never did (both logs of 11-29, 20:21:18).
+    /// </summary>
+    private void OnOwnCreatureDie(
+        Action<HealthManager, float?, AttackTypes, NailElements, GameObject, bool, float, bool, bool> orig,
+        HealthManager self,
+        float? attackDirection,
+        AttackTypes attackType,
+        NailElements nailElements,
+        GameObject source,
+        bool ignoreEvasion,
+        float corpseFlingMultiplier,
+        bool overrideSpecialDeath,
+        bool disallowDropFlying
+    ) {
+        // A part with health of its own, like the chomper under the lily pad of the clover woods, dies in every game
+        // too, which tells its own death to its lily pad: struck to death in one game, it lived on in another, where
+        // the blow that killed it came as it had sunk back under the water, and bit there at the next landing
+        var own = !self.isDead && OwnCreatures.RollsUnderPlace(self.gameObject);
+        var tells = own && !_dyingAsTold;
+
+        // A death at a blow of another player that is played here, or by what it lost in the scene host's game, is the
+        // scene host's game's to tell, but for one that a state machine outside the creature deals as it hears of the
+        // blow, which that game may hold for this game's word: the controller of the fight with the two drillers of the
+        // coral, which follows the scene host's (see CoopSave.DirectedFights), kills the last of them as it is struck
+        // with no health left
+        var othersToTell = (CoopHits.IsReplayingPartnersStrike || _takingToldLoss) &&
+                           IsSceneHost?.Invoke() != true && !DealtFromOutside(self);
+        if (tells && othersToTell && self.hasSpecialDeath && !overrideSpecialDeath &&
+            OwnCreatures.FollowsSceneHost(self.gameObject) && !OwnCreatures.IsMarkedDead(self.gameObject) &&
+            HutongGames.PlayMaker.FsmExecutionStack.ExecutingFsm == null && HearsNoHealth(self)) {
+            Logger.Info(
+                $"[Own creatures] '{OwnCreatures.PlaceOf(self.gameObject)}' has no health left here, {self.hp}, at a " +
+                "blow of another player, and plays its death as the scene host's game or theirs tells it"
+            );
+            self.NonFatalHit(ignoreEvasion);
+            return;
+        }
+
+        var steps = tells && !othersToTell ? new List<(CoopSaveUpdate Word, bool Handed)>() : null;
+        var starts = own && _dying.TryAdd(self, steps);
+        CoopSaveUpdate? told;
+        try {
+            told = DieHere(
+                () => orig(
+                    self, attackDirection, attackType, nailElements, source, ignoreEvasion, corpseFlingMultiplier,
+                    overrideSpecialDeath, disallowDropFlying
+                ),
+                self, tells, othersToTell, attackDirection, corpseFlingMultiplier, overrideSpecialDeath
+            );
+        } finally {
+            if (starts) {
+                _dying.Remove(self);
+            }
+        }
+
+        if (told != null) {
+            SendToRoomMembers(told);
+        }
+
+        // What they went on to in it, and what the game handed them too where no word of a death has it die in the
+        // others, as it was made to play its death with health left
+        if (starts && steps != null && told?.Key != 1) {
+            var diesThere = told != null || OwnCreatures.IsMarkedDead(self.gameObject);
+            foreach (var (word, handed) in steps) {
+                if (!handed || !diesThere) {
+                    SendToRoomMembers(word);
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// The creature that dies now whose death a step of a state machine of an object is of, as it is on the creature,
+    /// on a part under it, or on what the game tells in the creature's place that it has no health, or null.
+    /// </summary>
+    private HealthManager? DyingOf(GameObject creature) {
+        foreach (var dying in _dying.Keys) {
+            if (creature.transform.IsChildOf(dying.transform) || dying.zeroHPEventOverride == creature) {
+                return dying;
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Whether the game hands a state machine the death of its creature now (see DeathEvents).
+    /// </summary>
+    private static bool HandedInDeath(Fsm fsm) {
+        return fsm.LastTransition is { } way && DeathEvents.Contains(way.EventName);
+    }
+
+    /// <summary>
+    /// Whether a step of a state machine is of the death that its creature dies now: one that the game hands it, or, in
+    /// a death that another game told, any, as it looks where that one's looked and rolls what that one's rolled.
+    /// </summary>
+    private bool IsStepOfDeath(Fsm fsm, GameObject creature) {
+        return _dying.Count > 0 && DyingOf(creature) != null && (_dyingAsTold || HandedInDeath(fsm));
+    }
+
+    /// <summary>
+    /// Whether a blow of another player is the one that a creature died of there, as their game told, and died of here
+    /// as told, or one of theirs before it: the maestro's little automatons died three times over here, at the step of
+    /// their death, at the word of it and at the blow (the user's log of 11-29, 20:31:47.023).
+    /// </summary>
+    private bool DiedOfBlow(HealthManager health, ushort striker, uint strike) {
+        return _diedOfBlows.TryGetValue(health, out var blow) && blow.Striker == striker && strike <= blow.Strike;
+    }
+
+    /// <summary>
+    /// Has a creature die as the game has it (see <see cref="OnOwnCreatureDie"/>): the word of the death that this game
+    /// tells the members in the room, or null.
+    /// </summary>
+    private CoopSaveUpdate? DieHere(
+        Action die,
+        HealthManager self,
+        bool tells,
+        bool othersToTell,
+        float? attackDirection,
+        float corpseFlingMultiplier,
+        bool overrideSpecialDeath
+    ) {
+        // Where it is and how it is turned as the blow kills it, where every other game has it die too, and where its
+        // death looks, which its death here looks at too, as every other game's does (see DeathLookHere)
+        var transform = self.transform;
+        var where = transform.position;
+        var facing = transform.localScale.x;
+        var turned = transform.eulerAngles.z;
+        var (lookedAt, look) = tells && !othersToTell && !OwnCreatures.IsMarkedDead(self.gameObject)
+            ? DeathLookHere(self.gameObject)
+            : (ThrownThings.NoPlayer, where);
+        var beside = lookedAt != ThrownThings.NoPlayer ? look - where : Vector3.zero;
+        if (lookedAt != ThrownThings.NoPlayer) {
+            OwnCreatures.SeeTargetAtDeath(self.gameObject, look);
+        }
+
+        // How fast it goes and falls, which a death that its state machines play goes on with, and, in the scene host's
+        // game, how many times it rolled, from which that death rolls on
+        var body = self.GetComponent<Rigidbody2D>();
+        var speed = body != null ? body.linearVelocity : Vector2.zero;
+        var fall = body != null ? body.gravityScale : 0f;
+        List<int> counts = [(int) (CoopHits.IsMakingLocalStrike ? CoopHits.LocalStrikeNumber : 0)];
+        if (tells && IsSceneHost?.Invoke() == true) {
+            SharedDice.RollByName(self.gameObject, OwnCreatures.RollName(self.gameObject));
+            counts.AddRange(SharedDice.RollCounts(self.gameObject));
+        }
+
+        // Whether its state machines play this death, as the game hands it to them (ZERO HP) for one with a death of
+        // its own, which one of them may mark as dead at once: the boss of the shrine of the bell town goes into its
+        // death at that word and marks itself dead there, and its end then plays on, with the strike of the player
+        // that ends it (USER 11-29 "21黑寡妇打完我看不到我朋友了，她可能是进击杀动画了，但是如果是这样为啥我没进")
+        var playsItsDeath = self.hasSpecialDeath && !overrideSpecialDeath;
+        die();
+        var died = self.isDead || self.hasSpecialDeath && self.hp <= 0 && HearsNoHealth(self);
+
+        // No death came of it, like at the end of a phase of a boss (see below): nothing of it looks there
+        if (!died) {
+            OwnCreatures.ForgetDeathLook(self.gameObject);
+        }
+
+        // A boss that dies here, at a blow or as told, stands the local player up if they lie in their cocoon (see
+        // StandUpAsABossDies): the end of a boss that takes the character found the player lying there, as each game
+        // plays it on its own player (see BossRoomCoop.Endings)
+        if (OwnCreatures.Has(self.gameObject) && died) {
+            StandUpAsABossDies(self);
+        }
+
+        // One whose state machines play its death, like a boss, is never marked dead, and dies again at each blow
+        // that finds it with no health: it is told once, where they play it as the game tells them that it has none.
+        // One whose state machines go on by their own look at its health, like the boss at the end of the second act
+        // through its phases, comes to no health at the end of each phase, which is no death: every game takes every
+        // blow, and its own look plays its phases and its death, as the scene host's game tells that it has none (see
+        // CoopSave.OwnHealth; USER 11-17 "转阶段后的报数之类的会有问题吗": the end of its first phase would go to the
+        // others as its death, and their game would play a death of it that did nothing but let go of the blows that
+        // it still had to take)
+        if (tells && !self.isDead && self.hasSpecialDeath && self.hp <= 0 && !HearsNoHealth(self)) {
+            TellOwnEmptied(self);
+            return null;
+        }
+
+        if (!tells || !died || !OwnCreatures.MarkDead(self.gameObject) || othersToTell) {
+            return null;
+        }
+
+        var creature = self.gameObject;
+        var place = OwnCreatures.PlaceOf(creature);
+        var death = OwnCreatures.CountDeath(creature);
+        Logger.Info(
+            $"[Own creatures] '{place}' died here at ({where.x:F1}, {where.y:F1}), its death {death} here, as the " +
+            "members in the room are told" + (lookedAt != ThrownThings.NoPlayer
+                ? $", its death looking at the player {beside.x:F1}, {beside.y:F1} from it"
+                : "")
+        );
+        var word = new CoopSaveUpdate {
+            Kind = CoopSaveUpdateKind.OwnCreature,
+            Scene = creature.scene.name,
+            ObjectPath = place,
+            PartCount = 2,
+            Sequence = death,
+            Key = self.isDead && !playsItsDeath ? 1UL : 0UL,
+            Part = lookedAt,
+            Amounts = counts,
+            Values = [
+                where.x, where.y, facing, turned, beside.x, beside.y, corpseFlingMultiplier, speed.x, speed.y, fall
+            ]
+        };
+        if (attackDirection is { } direction) {
+            word.Values.Add(direction);
+        }
+
+        return word;
+    }
+
+    /// <summary>
+    /// Whether the death of a creature, or of a part of one with health of its own, is dealt by a state machine that
+    /// is not of the creature, nor of a part of it, which runs now (InstaDeath), like the controller of a fight. A part
+    /// of the creature, taken for one from outside, told a death of its own that the replay of a partner's blow dealt
+    /// here, which the partner's game tells (review of 1d687b9).
+    /// </summary>
+    private static bool DealtFromOutside(HealthManager health) {
+        return HutongGames.PlayMaker.FsmExecutionStack.ExecutingFsm?.GameObject is { } dealer && dealer != null &&
+               OwnCreatures.Owning(dealer) != OwnCreatures.Owning(health.gameObject);
+    }
+
+    /// <summary>
+    /// Whether a state machine of a creature goes on as the game tells it that it has no health left (ZERO HP), by
+    /// which it plays its death, like the boss whose fight lets rocks fall.
+    /// </summary>
+    internal static bool HearsNoHealth(HealthManager health) {
+        foreach (var machine in health.GetComponents<PlayMakerFSM>()) {
+            var fsm = machine.Fsm;
+            if (fsm.GlobalTransitions.Concat(fsm.States.SelectMany(state => state.Transitions))
+                .Any(transition => transition.EventName == "ZERO HP")) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// The player whom the actions of a creature that every game runs by itself aim at here, for the word of its step
+    /// or death: the player it goes after, or, while it goes after no one in particular, this game's own, at whom the
+    /// game's actions aim then. Told as no one, it went after no one in particular in the other games too, where it
+    /// aimed at each game's own player: the bone flyers of the arena that came out in the last wave charged at the user
+    /// in the user's game and at Luminary in Luminary's, which ran the room; one flew on into another in the user's game
+    /// and was put back 5.1 to where Luminary's had stopped (USER 11-29 "那个飞虫刚出场表演撞的时候就闪现过了").
+    /// </summary>
+    /// <param name="creature">The creature.</param>
+    private static GameObject? AimedAtHere(GameObject creature) {
+        if (GamePatcher.TargetOf(creature) is { } target) {
+            return target;
+        }
+
+        var hero = HeroController.SilentInstance;
+        return hero != null ? hero.gameObject : null;
+    }
+
+    /// <summary>
+    /// The player at whom the death of a creature that every game runs by itself looks as it dies here, as the word of
+    /// a player names them (see ThrownThings.CodeOf), and where, which the word of its death tells every other game,
+    /// whose death looks there, as it does here (see OwnCreatures.SeeTargetAtDeath): the player whose blow kills it,
+    /// where they stood from it as the blow landed, whomever it goes after; this game's player where they stand, and
+    /// another where their game had them beside it, on that side of it (see CoopHits.HitRoomObject). One that no blow
+    /// of a player kills looks at the player it goes after, as the game has its death look. The game's own death of a
+    /// creature looks at the player that it goes after, who in a game of one is the one who strikes: the stick insect
+    /// of a boss's fight, which a blow of the user's killed in Luminary's game as it flew over them, looked there to
+    /// where the user stood a hair to its left and flung its body to the right, while the word told the user's game
+    /// that the player it went after stood 3.6 to its right, where it had flown on to by then, and the body flew off the
+    /// other way there, 15.7 apart (both logs of 12-01, 21:34:00.085 and 21:34:00.617; USER 12-03 "死了就是死了啊，谁打的，
+    /// 它就往哪边死啊", "修吧").
+    /// </summary>
+    /// <param name="creature">The creature, or a part of one with health of its own.</param>
+    private static (ushort Player, Vector3 Place) DeathLookHere(GameObject creature) {
+        if (CoopHits.IsMakingLocalStrike && HeroController.SilentInstance is { } hero) {
+            return (ThrownThings.ThrowersPlayer, hero.transform.position);
+        }
+
+        if (CoopHits.IsReplayingPartnersStrike && OwnCreatures.TargetSeen is { } seen &&
+            seen.Creature == OwnCreatures.Owning(creature)) {
+            return (CoopHits.ReplayedStriker, seen.Place);
+        }
+
+        var target = AimedAtHere(creature);
+        return target != null
+            ? (ThrownThings.CodeOf?.Invoke(target) ?? ThrownThings.NoPlayer, target.transform.position)
+            : (ThrownThings.NoPlayer, creature.transform.position);
+    }
+
+    /// <summary>
+    /// The word of a step that a creature that every game runs by itself took here, with how fast it went and fell,
+    /// what the state that it leaves worked with, what its picks at random kept of their past picks (see
+    /// SharedDice.WritePastPicks) and where its walk is (see GamePatcher.WriteWalk), which a game that
+    /// waits for the step takes it with: a boss reckons the speed of its jump from where the player it goes after
+    /// stands, which each game has a little elsewhere, and jumped as far as its own game had it, to be moved where the
+    /// scene host's landed as it landed (USER 11-15, of that fight, "只有一步闪了一下，其他时候都很丝滑"). So does where the
+    /// player that it goes after was beside it, which the start of the step turns to and measures by in every game
+    /// (see SeeTargetAsTold). The variables named in <paramref name="setOnIt"/> go with what the state worked with. A
+    /// step that the others wait for goes with where the state put the pieces of the creature that it let go into the
+    /// room, which a game that stopped short in the state for it never put there (see <see cref="PiecesPutBy"/>).
+    /// </summary>
+    private CoopSaveUpdate OwnCreatureUpdate(
+        PlayMakerFSM machine,
+        OwnStep step,
+        IEnumerable<string>? setOnIt = null,
+        bool waitedFor = false
+    ) {
+        var transform = machine.transform;
+        var speed = machine.TryGetComponent<Rigidbody2D>(out var body) ? body.linearVelocity : Vector2.zero;
+        var fall = body != null ? body.gravityScale : 0f;
+        var fsm = machine.Fsm;
+
+        // Where the player that it goes after is beside it, as this game has them, or as the game whose step it takes
+        // had them (see OwnCreatures.TargetThere)
+        var target = OwnCreatures.TargetThere is { } there && there.Creature == machine.gameObject
+            ? there.There
+            : AimedAtHere(machine.gameObject);
+        var beside = target != null ? target.transform.position - step.Place : Vector3.zero;
+
+        // The first step of a state machine leaves no state. With what the state worked with goes with every step the
+        // creature that it fights, if it fights the room's creatures (see CoopSave.OwnFighters)
+        var fought = FoughtBy(fsm);
+        var worked = fsm.ActiveState is { } state
+            ? ToldValues.Of(
+                fsm, WorkedWith(state).Concat(setOnIt ?? []).Concat(fought).Distinct(), fought,
+                waitedFor ? PiecesPutBy(state, machine.gameObject) : null
+            )
+            : ToldValues.None;
+        using var stream = new MemoryStream();
+        using (var writer = new BinaryWriter(stream)) {
+            worked.Write(writer);
+            SharedDice.WritePastPicks(writer, fsm);
+            writer.Write(SharedDice.BouncesOf(machine.gameObject));
+            WriteChildPicks(writer, fsm, step.State);
+            GamePatcher.WriteWalk(writer, machine.gameObject);
+        }
+
+        var switches = EncodeSwitches(fsm);
+        return new CoopSaveUpdate {
+            Kind = CoopSaveUpdateKind.OwnCreature,
+            Records = switches == null ? [] : [switches],
+            Scene = machine.gameObject.scene.name,
+            ObjectPath = OwnCreatures.PlaceOf(machine.gameObject),
+            FsmName = MachineKeys.Of(machine),
+            StateName = step.State,
+            Amounts = step.Counts,
+            Part = ThrownThings.CodeOf?.Invoke(AimedAtHere(machine.gameObject)) ?? ThrownThings.NoPlayer,
+            Values = [
+                step.Place.x, step.Place.y, transform.localScale.x, transform.eulerAngles.z,
+                SharedDice.SongOf(machine.gameObject), speed.x, speed.y, fall, beside.x, beside.y
+            ],
+            Bytes = stream.ToArray()
+        };
+    }
+
+    /// <summary>
+    /// Has a state machine that gets by itself to a step of the scene host's go on with what the looks at the players
+    /// of the state that it leaves found there. A state that aims some time after it starts and ends after a while by
+    /// itself aimed where each game had the player: the great jellyfish of the coral tower charged up to 29° apart in
+    /// the two games, and ended its charge up to 5.0 apart (both logs of 11-29, 19:52:36.697 and 20:25:41.415), though
+    /// the scene host's step had come before its own in all 18 of those logs.
+    /// </summary>
+    /// <param name="fsm">The state machine, in the state that it leaves.</param>
+    /// <param name="step">The step, which holds what that state worked with there.</param>
+    private void TakeLooksAsTold(Fsm fsm, CoopSaveUpdate step) {
+        if (fsm.ActiveState is not { } left || LookedUpBy(left) is not { Count: > 0 } names) {
+            return;
+        }
+
+        var before = names.ToDictionary(name => name, name => fsm.Variables.GetVariable(name)?.ToString());
+        using var reader = new BinaryReader(new MemoryStream(step.Bytes));
+        ToldValues.Read(reader).ApplyTo(fsm, names);
+        var changed = names.Where(name => fsm.Variables.GetVariable(name)?.ToString() != before[name])
+            .Select(name => $"'{name}' {fsm.Variables.GetVariable(name)} rather than {before[name]}").ToList();
+        if (changed.Count > 0) {
+            Logger.Info(
+                $"[Own creatures] '{OwnCreatures.PlaceOf(fsm.GameObject)}' goes on from '{left.Name}' of " +
+                $"'{fsm.Name}' with what that state's looks at the players found in the scene host's game: " +
+                string.Join(", ", changed)
+            );
+        }
+    }
+
+    /// <summary>
+    /// The variables in which a state keeps what its looks at the players find, and what it works out from that, found
+    /// once for each state. None of one that does something to a player, whose looks are about that player.
+    /// </summary>
+    private HashSet<string> LookedUpBy(FsmState state) {
+        if (!_lookedUpBy.TryGetValue(state, out var names)) {
+            names = [];
+            if (!Entity.Action.FsmReader.DealsWithThePlayerIn(state)) {
+                foreach (var action in state.Actions) {
+                    if (action.Enabled && (IsPlayerLook(action) || WorksOutItself(action) &&
+                            Entity.Action.FsmReader.ValueVariablesOf(action).Any(names.Contains))) {
+                        var written = Entity.Action.FsmReader.ValueVariablesStoredBy(action);
+                        if (CombatSurvey.Enabled) {
+                            var variables = written.ToArray();
+                            CombatSurvey.LookupSource(state, action.GetType().Name, variables);
+                            names.UnionWith(variables);
+                        } else {
+                            names.UnionWith(written);
+                        }
+                    }
+                }
+
+                var targets = ToldValues.PlayerTargetsIn(state, LooksAtPlayersAtTimes);
+                if (CombatSurvey.Enabled) CombatSurvey.LookupSource(state, "PlayerTargetsIn", targets);
+                names.UnionWith(targets);
+            }
+
+            _lookedUpBy[state] = names;
+        }
+
+        if (CombatSurvey.Enabled) CombatSurvey.SawLookup(state, names);
+        return names;
+    }
+
+    /// <summary>
+    /// The kinds of actions that put an object somewhere at once, which they are given in their field 'gameObject' or
+    /// 'GameObject' (see <see cref="PiecesPutBy"/>).
+    /// </summary>
+    private static readonly HashSet<string> PieceMoverTypes = [
+        "Translate", "TranslateRandom", "SetPosition", "SetPosition2d", "SetPosition2D", "SetPositionToObject",
+        "SetPositionToObject2D", "SetPositionToObject2DV2"
+    ];
+
+    /// <summary>
+    /// The field of the object of each kind of action that puts an object somewhere, or null for a kind without one,
+    /// by type (see <see cref="PiecesPutBy"/>).
+    /// </summary>
+    private static readonly Dictionary<Type, FieldInfo?> PutObjectFields = new();
+
+    /// <summary>
+    /// The names of the variables of a state machine that hold a piece of its creature that it let go into the room
+    /// and that the state puts somewhere, like the mark that a grasshopper of the clover woods casts its rays from and
+    /// pushes out once they hit nothing (see ToldValues' PlacedAt). A step that the others wait for goes with where it
+    /// stands, and the game that takes the step puts its own there, whatever its own state found: the user's game had
+    /// its rays hit where those of Luminary's game did not, stopped short of the push for the scene host's step, which
+    /// went on, and the grasshopper came out on the mark where it lay, 8.4 from where it came out there (both logs of
+    /// 12-01, 22:13:43.476 and 22:13:44.007; USER 12-03 "房主直接把结果发过来呢（，就是重投完的结果，然后客机直接执行。别管什么通不通的了").
+    /// Not the creature itself, whose place goes with each step, nor what hangs under it, which goes with it.
+    /// </summary>
+    /// <param name="state">The state that the step leaves.</param>
+    /// <param name="creature">The creature.</param>
+    private static List<string> PiecesPutBy(FsmState state, GameObject creature) {
+        var names = new List<string>();
+        foreach (var action in state.Actions) {
+            var type = action.GetType();
+            if (!action.Enabled || !PieceMoverTypes.Contains(type.Name)) {
+                continue;
+            }
+
+            // The game's own kinds name it 'GameObject', and may give it as a plain variable
+            if (!PutObjectFields.TryGetValue(type, out var field)) {
+                field = Array.Find(
+                    type.GetFields(BindingFlags.Instance | BindingFlags.Public),
+                    each => string.Equals(each.Name, "gameObject", StringComparison.OrdinalIgnoreCase) &&
+                            (each.FieldType == typeof(FsmOwnerDefault) || each.FieldType == typeof(FsmGameObject))
+                );
+                PutObjectFields[type] = field;
+            }
+
+            var held = field?.GetValue(action) switch {
+                FsmOwnerDefault { OwnerOption: OwnerDefaultOption.SpecifyGameObject } owner => owner.GameObject,
+                FsmGameObject variable => variable,
+                _ => null
+            };
+            if (held is { UseVariable: true, Name.Length: > 0, Value: { } thing } && thing != null &&
+                OwnCreatures.PieceOf(thing) != null && !thing.transform.IsChildOf(creature.transform) &&
+                !names.Contains(held.Name)) {
+                names.Add(held.Name);
+            }
+        }
+
+        return names;
+    }
+
+    /// <summary>
+    /// The names of the variables of what a state worked with, which go with the step out of it: what it worked out,
+    /// the objects that it found by where a player is (see LooksAtPlayersAtTimes), and what of the creature it holds,
+    /// like the point of its round that it makes for (see ToldValues.OwnPiecesHeldBy).
+    /// </summary>
+    private static IEnumerable<string> WorkedWith(FsmState state) {
+        return state.Actions.Where(action => action.Enabled).SelectMany(
+            action => Entity.Action.FsmReader.ValueVariablesOf(action).Concat(ToldValues.OwnPiecesHeldBy(action))
+        ).Concat(ToldValues.PlayerTargetsIn(state, LooksAtPlayersAtTimes));
+    }
+
+    /// <summary>
+    /// Tells a member who has come into the room where each creature that every game runs by itself is here and what
+    /// it does, or that it is dead, if this game is the scene host's. Their game has them where the room starts them.
+    /// Not while the local player is on the debug trip out of the room (see IsLeavingOnDebugTrip), in which a member
+    /// came into the new load of the room first: on the trip before, the silk boss, won here, was told dead to them,
+    /// died once more in their game, and as the local player came in, their game told it dead to them in turn, which
+    /// made the fight won twice (the user's log of 11-22, 20:50:14.756 and 17.140; USER "我们打了第二次，好诡异，丝母在左下
+    /// 角苏醒，然后最后打死了莫名其妙判赢两次（").
+    /// </summary>
+    /// <param name="player">The member.</param>
+    private void SendOwnCreaturesTo(ClientPlayerData player) {
+        if (OwnCreatures.Count == 0 || !_checkedMembers.Contains(player.Id) || IsSceneHost?.Invoke() != true) {
+            return;
+        }
+
+        if (IsLeavingOnDebugTrip?.Invoke() == true) {
+            Logger.Info(
+                $"[Own creatures] {player.Username} is told nothing of the creatures here: the local player is on " +
+                "the debug trip out of the room, to the new load of it that they came into"
+            );
+            return;
+        }
+
+        // Whether the creature of a walk here sees a player, which this game tells as it changes (see
+        // CoopSave.OwnWalks), is told again at its next look, to the member as to the others in the room
+        GamePatcher.RetellOwnWalks();
+
+        // What made each summon that is alive here, before what any creature here does, which their game makes as it
+        // did here (see CoopSave.OwnSummons), and which its maker there takes for its own as the step of its own here
+        // takes it there through the state that made it (see OwnCreatures.MakesSummon; review of 3653911)
+        foreach (var pair in OwnCreatures.All) {
+            var summon = pair.Key;
+            if (summon != null && OwnCreatures.MakerOf(summon) is { } maker &&
+                !(summon.TryGetComponent<HealthManager>(out var health) && health.isDead)) {
+                TellOwnMade(player, pair.Value.Scene, pair.Value.Place, maker);
+            }
+        }
+
+        // A dead one is taken away there, but for one whose end each game plays by itself, which dies there too, as
+        // it died here, so that their game plays the end on its player as well (USER 11-26 "各演各的"; see
+        // OwnCreatures.EachGameFrom): the widow, who marks herself dead as her end begins, was taken away there, and
+        // the member who came in neither bound her nor went into the memory that her end sends them to (review of
+        // b18af06..c5de11d). So does one that is dead in a death that it comes back from, like a bug of the maggot
+        // water that bursts and falls back into its pool: taken away there, it never came back in that game, which
+        // had one fewer of them than the others
+        foreach (var pair in OwnCreatures.All) {
+            var creature = pair.Key;
+            if (creature == null || creature.TryGetComponent<HealthManager>(out var health) && health.isDead &&
+                !(OwnCreatures.IsMarkedDead(creature) &&
+                  (OwnCreatures.PlaysEndInEachGame(creature) || ComesBackFromDeath(creature)))) {
+                Logger.Info($"[Own creatures] {player.Username} is told that '{pair.Value.Place}' is dead here");
+                TellTakenAway(player, pair.Value.Scene, pair.Value.Place);
+                continue;
+            }
+
+            // What the third act does to it, out or not, before its steps: the health that comes with them has what
+            // the game doubles for one that turns already
+            if (OwnThreads.WordFor(creature) is { } thread) {
+                thread.TargetId = player.Id;
+                Send(thread);
+            }
+
+            if (health != null) {
+                TellHealthTo(player, health);
+            }
+
+            // One that has not come out of where the room keeps it, as the save has it, does nothing yet, and a summon
+            // that is gone here, like a fly that flies off once the conductor is dead, is taken away there: their game
+            // had made it, and it flew about there, as nothing told it what it does (review of 3653911). One that has
+            // not come out yet, which never ran, like the fly that a cocoon keeps until it lets it out, waits there as
+            // here, as their maker made it so too: taken away, it died there as it came out (see UpdateDeathsOwed). A
+            // flyer of a flock that flew off here, or is on its way off, is taken away there too, where it has come out
+            // as the room loaded it, and so is an ally that left the room here, which waits there to fight (see
+            // NoteLeaving)
+            var flyerIsGone = GamePatcher.IsFlyerGone(creature);
+            if (flyerIsGone || !creature.activeInHierarchy) {
+                if (flyerIsGone || _gone.Contains(creature) || OwnCreatures.MakerOf(creature) != null &&
+                    creature.GetComponents<PlayMakerFSM>().Any(machine => machine.Fsm.Started)) {
+                    Logger.Info($"[Own creatures] {player.Username} is told that '{pair.Value.Place}' is gone here");
+                    TellTakenAway(player, pair.Value.Scene, pair.Value.Place);
+                }
+
+                continue;
+            }
+
+            // One that lies dead here, of a death that it comes back from, like a fly of the conductor's until it is
+            // called back, dies there as it died here: set straight into the state where it lies, it stood there as
+            // the states before had left it, seen and in the way of the players (review of 3653911). Not one that has
+            // its health back already and waits in the state that gave it back, like a bug of the maggot water in its
+            // pool, where it lies as the room starts too
+            if (health != null && OwnCreatures.IsMarkedDead(creature) && !HasHealthBack(health)) {
+                TellLyingDead(player, pair.Value.Scene, pair.Value.Place, creature);
+                continue;
+            }
+
+            // A state machine that waits here for a player to talk to the creature is told last, as the game has it:
+            // the map seller's talk waits for a player once her fight machine is home and tells it that she is ready.
+            // Their game walks each machine into its step through the states between (see WalkInto), and the way of
+            // another machine may switch off what the talk needs: her fight machine, still at the start of her stay
+            // away there, went through it on its way home, which switched off her prompt and her look at the player,
+            // and the states of her coming back that switch them on again lie beyond where the way ends. Told first,
+            // her talk machine was left so, and the member could not talk to her (Luminary's log of 11-28,
+            // 16:12:52.180; her chat "我不能duihua")
+            foreach (var machine in creature.GetComponents<PlayMakerFSM>().OrderBy(WaitsForTalkHere)) {
+                if (!OwnCreatures.RunsInEachGame(machine)) {
+                    TellOwnState(player, machine, health);
+                }
+            }
+        }
+
+        // The health of the parts with one of their own, and the parts that take their steps as their creatures do, of
+        // those that are alive and out here
+        foreach (var (part, creature) in OwnCreatures.AllParts()) {
+            if (part != null && part.TryGetComponent<HealthManager>(out var partsHealth)) {
+                TellHealthTo(player, partsHealth);
+            }
+
+            if (part == null || creature == null || !creature.activeInHierarchy || !part.activeInHierarchy ||
+                creature.TryGetComponent<HealthManager>(out var health) && health.isDead) {
+                continue;
+            }
+
+            foreach (var machine in part.GetComponents<PlayMakerFSM>()) {
+                if (TakesOwnSteps(machine) && !OwnCreatures.RunsInEachGame(machine)) {
+                    TellOwnState(player, machine, null);
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Whether a state machine of a creature is in a state where the creature waits for a player to talk to it (see
+    /// Talks.WaitsForOne), which a member who has come into the room is told after the creature's other state
+    /// machines (see <see cref="SendOwnCreaturesTo"/>).
+    /// </summary>
+    private static bool WaitsForTalkHere(PlayMakerFSM machine) {
+        return machine.Fsm.ActiveState is { } state && Entity.Talks.WaitsForOne(state);
+    }
+
+    /// <summary>
+    /// Tells a member who has come into the room that a creature that every game runs by itself is not out here, dead
+    /// or gone, at which their game takes it away (see OnOwnCreature).
+    /// </summary>
+    private void TellTakenAway(ClientPlayerData player, string scene, string place) {
+        Send(new CoopSaveUpdate {
+            TargetId = player.Id,
+            Kind = CoopSaveUpdateKind.OwnCreature,
+            Scene = scene,
+            ObjectPath = place,
+            PartCount = 1
+        });
+    }
+
+    /// <summary>
+    /// Tells a member who has come into the room of the death of a creature that every game runs by itself that lies
+    /// dead here, of a death that it comes back from, where it lies, which their game plays as one that it was just
+    /// told of, by its number here (see OnOwnCreature), but for what it drops and the kill in the journal, which are
+    /// those of the players who were here as it died (see <see cref="OwnLyingDeadKey"/>).
+    /// </summary>
+    private void TellLyingDead(ClientPlayerData player, string scene, string place, GameObject creature) {
+        var lying = creature.transform;
+        var at = lying.position;
+        Logger.Info($"[Own creatures] {player.Username} is told that '{place}' lies dead here, and dies there too");
+        Send(new CoopSaveUpdate {
+            TargetId = player.Id,
+            Kind = CoopSaveUpdateKind.OwnCreature,
+            Scene = scene,
+            ObjectPath = place,
+            PartCount = 2,
+            Sequence = OwnCreatures.DeathsOf(creature),
+            Key = OwnLyingDeadKey,
+            Part = ThrownThings.NoPlayer,
+            Values = [at.x, at.y, lying.localScale.x, lying.eulerAngles.z, 0f, 0f]
+        });
+    }
+
+    /// <summary>
+    /// Whether a creature that every game runs by itself that died has health again (see OwnCreatures.MarkAlive).
+    /// </summary>
+    private static bool HasHealthBack(HealthManager health) {
+        return health.hp > 0 && !health.isDead;
+    }
+
+    /// <summary>
+    /// Whether a creature that every game runs by itself that is dead comes back from the death that it is in: one of
+    /// its state machines goes on from its state, by the ways out of the states, to one that gives it its health back
+    /// (HealthManager.RefillHP) or marks it as dead no more (SetIsDead). Not one that has come to a state for good, as
+    /// the muckman does that is not to come up again, or that was switched off as it died.
+    /// </summary>
+    private static bool ComesBackFromDeath(GameObject creature) {
+        if (!creature.activeInHierarchy) {
+            return false;
+        }
+
+        foreach (var machine in creature.GetComponents<PlayMakerFSM>()) {
+            if (machine.Fsm.ActiveState is not { } now) {
+                continue;
+            }
+
+            var seen = new HashSet<FsmState> { now };
+            var toGo = new Queue<FsmState>(seen);
+            while (toGo.Count > 0) {
+                var state = toGo.Dequeue();
+                if (state.Actions.Any(GivesHealthBack)) {
+                    return true;
+                }
+
+                foreach (var way in state.Transitions) {
+                    if (machine.Fsm.GetState(way.ToState) is { } next && seen.Add(next)) {
+                        toGo.Enqueue(next);
+                    }
+                }
+            }
+        }
+
+        return false;
+
+        static bool GivesHealthBack(FsmStateAction action) {
+            return action is HutongGames.PlayMaker.Actions.CallMethodProper { methodName.Value: "RefillHP" } or
+                HutongGames.PlayMaker.Actions.SetIsDead { setValue.Value: false };
+        }
+    }
+
+    /// <summary>
+    /// Tells a member who has come into the room which state a state machine of a creature that every game runs by
+    /// itself, or of a part of one, is in here, whether it is shown here, and the creature's health. Not of one that is
+    /// in none, as the game never ran it: the word of one that has not even an empty name of a state could not be
+    /// written, and all that went with it was lost, so that the user, who came into a room of eight such guards, was
+    /// told nothing of any creature there (Luminary's log of 11-29, 19:55:46.956).
+    /// </summary>
+    private void TellOwnState(ClientPlayerData player, PlayMakerFSM machine, HealthManager? health) {
+        var fsm = machine.Fsm;
+        if (fsm.ActiveState is not { } state) {
+            return;
+        }
+
+        var thing = machine.gameObject;
+        var last = _ownSteps.TryGetValue(fsm, out var steps) && steps.Count > 0 ? steps[^1] : (OwnStep?) null;
+        var now = SharedDice.RollCounts(thing);
+        var counts = last is { } step && step.State == state.Name
+            ? SharedDice.WithOwnFrom(fsm, step.Counts, now)
+            : now;
+        var update = OwnCreatureUpdate(
+            machine,
+            new OwnStep(state.Name, counts, thing.transform.position, thing.transform.localScale.x)
+        );
+        update.TargetId = player.Id;
+        update.PartCount = OwnToldPart;
+
+        // The player whose move it is in here, which their own follows as it goes into it (see FollowExtractAsTold)
+        update.Key = LeaderCodeOf(fsm);
+
+        // Whether it is shown here, as the states that show it and hide it made it (see OnOwnCreature)
+        var shown = thing.TryGetComponent<Renderer>(out var look) && look.enabled;
+        update.Values.Add(shown ? 1f : 0f);
+
+        // Their own has all its health, which the blows before they came took here, and counts its deaths from as many
+        // as it had here, of one that came back from them (see OwnCreatures.TakeDeath)
+        if (health != null) {
+            update.Values.Add(health.hp);
+            update.Sequence = OwnCreatures.DeathsOf(thing);
+        }
+
+        Logger.Info(
+            $"[Own creatures] {player.Username} is told that '{OwnCreatures.PlaceOf(thing)}' is in " +
+            $"'{state.Name}' of '{fsm.Name}' here" + (look != null && !shown ? ", out of sight" : "") +
+            (health != null ? $", with {health.hp} health" : "")
+        );
+        Send(update);
+    }
+
+    /// <summary>
+    /// Keeps a creature that every game runs by itself to a step that the scene host's took, or to its death there.
+    /// </summary>
+    /// <param name="player">The player whose game is the scene host's.</param>
+    /// <param name="update">The update.</param>
+    /// <param name="resumingLeap">Whether this follows a locally completed leap or catch.</param>
+    private void OnOwnCreature(ClientPlayerData player, CoopSaveUpdate update, bool resumingLeap = false) {
+        if (update.PartCount == RetiredOwnLetGoPart) {
+            return;
+        }
+
+        var place = update.ObjectPath;
+
+        // Where a creature is in a move after a player in the scene host's game, a few times a second, which nothing
+        // waits for and nothing keeps: the next one tells it again (see CoopSave.OwnFollows)
+        if (update.PartCount == OwnFollowPart) {
+            if (OwnCreatures.Find(update.Scene, place) is { } moving) {
+                TakeOwnFollow(player, moving, update);
+            }
+
+            return;
+        }
+
+        // A summon that is not made or started here yet waits for it (see CoopSave.OwnSummons)
+        if (OwnCreatures.IsSummonPlace(place) && KeepsSummonWord(player, update)) {
+            return;
+        }
+
+        // Its health there, or that of a part of it with health of its own, whether it is out here or not (see
+        // CoopSave.OwnLosses)
+        if (update.PartCount is OwnLossPart or OwnSetPart or OwnHealPart) {
+            TakeWordOfHealth(player, update);
+            return;
+        }
+
+        if (OwnCreatures.Find(update.Scene, place) is not { } creature) {
+            Logger.Info($"[Own creatures] {player.Username}'s game told of '{place}', which does not run here");
+            return;
+        }
+
+        // What the third act does to it there, whether it is out here yet or not: one that comes out later is set up
+        // by it as it starts
+        if (update.PartCount == OwnThreads.WordPart) {
+            OwnThreads.Take(creature, update, player.Username);
+            return;
+        }
+
+        // The rocks that a fight lets fall have no health, and never die (see OwnCreatures)
+        var hasHealth = creature.TryGetComponent<HealthManager>(out var health);
+
+        // One that is not out here yet dies here as it comes out, and one of a wave of an arena once the wave called
+        // it out here, which counts it then (see UpdateDeathsOwed): let go of, it came out alive later and fought on
+        // in this game alone, as a member came in after it died there, or as the wave that lets it out started there
+        // a moment before it did here (11-24 review; USER 11-25 "做吧"). So does one whose cage has the local player,
+        // which the game keeps from harm until the capture takes them away, and whose death in the game lets go of
+        // them only by halves, as it never comes then: they were left hidden, floating and unable to save, as the
+        // partner killed it in their game, where it had caught nobody (review of 59f478f)
+        if (update.PartCount is 1 or 2 && hasHealth && !health.isDead &&
+            (!creature.activeInHierarchy || ArenaCoop.WaitsForItsWave(creature) || CagesLocalPlayer(creature))) {
+            if (_deathsOwed.TryAdd(creature, (player, update))) {
+                _wordsAsItComesOut.Remove(creature);
+                var told = update.PartCount == 1 ? "is dead" : "died";
+                Logger.Info(
+                    $"[Own creatures] '{place}' {told} in {player.Username}'s game, and " +
+                    (CagesLocalPlayer(creature)
+                        ? "has the local player in its cage here: it dies here if it lets go of them"
+                        : "is not out here yet: it dies here as it comes out")
+                );
+            }
+
+            return;
+        }
+
+        // A creature that fights the room's creatures beside the players, or another that comes out so, like the flea
+        // whose cage a member who came in later still has whole, is out where it is out in another game (see
+        // CoopSave.OwnFighters), and goes on as there once it runs. So does one that its wave has called out there and
+        // not here yet, once its wave here has
+        if (update.PartCount is not (1 or 2 or OwnStrikeDonePart) && ComesOutAsThere(player, update, creature)) {
+            return;
+        }
+
+        if (!creature.activeInHierarchy || hasHealth && health.isDead) {
+            Logger.Info(
+                $"[Own creatures] {player.Username}'s game told of '{place}', which is dead or not out here" +
+                (update.PartCount is 1 or 2 ? ", and dead there too" : $", and went to '{update.StateName}' there")
+            );
+            return;
+        }
+
+        // Dead there before the member came in: taken away, as the room has it there
+        if (update.PartCount == 1) {
+            Logger.Info(
+                $"[Own creatures] '{place}' is dead or gone in {player.Username}'s game and is taken away here"
+            );
+            _gone.Add(creature);
+            creature.SetActive(false);
+            _creatureEntryLooks.Release(creature);
+            return;
+        }
+
+        // Died there just now: it dies here too, as the game has a creature die, though the blow that killed it there
+        // did not here, or has not come yet
+        if (update.PartCount == 2) {
+            ForgetAwaitedBlows(creature);
+            if (!OwnCreatures.TakeDeath(creature, update.Sequence)) {
+                Logger.Info(
+                    $"[Own creatures] '{place}' died in {player.Username}'s game, its death {update.Sequence} there, " +
+                    $"which it played here already, of {OwnCreatures.DeathsOf(creature)} here"
+                );
+                return;
+            }
+
+            // What it did there before a death that its state machines play, it does before it here
+            if (update.Key == 0) {
+                TakeStepsBeforeDeath(creature);
+            }
+
+            // Where it is here, turned as there, and it falls the way that it fell there (see below), also one whose
+            // state machines play its death, like the boss that falls, talks and leaps away after the fight: that the
+            // two games' went apart was that each fell its own way (USER 11-20 "感觉有位置不一致，比如说boss死的位置不一致", "可是我们两边boss向相
+            // 反的方向弹出去了"; USER 12-01 "但是11-20号那次不一致不是因为boss没有正确的朝着玩家命中它时候的方向倒吗"). One out of sight here, like a driller
+            // under the ground, dies where it died there, as its corpse comes out where it is, and one that lies dead,
+            // for a member who came in, where it lies
+            var dying = creature.transform;
+            var diedAt = new Vector3(update.Values[0], update.Values[1], dying.position.z);
+            var lay = update.Key == OwnLyingDeadKey;
+            var isPut = lay || IsUnseen(creature);
+            var lookedAt = update.Part != ThrownThings.NoPlayer;
+            Logger.Info(
+                $"[Own creatures] '{place}' died in {player.Username}'s game, its death {update.Sequence} there, and " +
+                $"dies here too, where it {(isPut ? "did there" : "is here")}, " +
+                $"{Vector2.Distance(dying.position, diedAt):F1} away, with {health.hp} health here" + (lookedAt
+                    ? $", its death looking at the player {update.Values[4]:F1}, {update.Values[5]:F1} from it there"
+                    : "")
+            );
+            if (isPut) {
+                if (CombatSurvey.Enabled) {
+                    CombatMetrics.Sample("position_correction_units", new CombatMetrics.Location(creature.scene.name, "", "", ""),
+                        lay ? "entry_corpse" : "death", Vector2.Distance(dying.position, diedAt));
+                }
+                dying.position = diedAt;
+                dying.rotation = Quaternion.Euler(0f, 0f, update.Values[3]);
+            }
+
+            // Its death looks where that game's looked, at the player whose blow killed it there, where they stood from
+            // it as the blow landed, or at the player that it went after (see DeathLookHere), and falls the way it fell
+            // there
+            var scale = dying.localScale;
+            scale.x = update.Values[2];
+            dying.localScale = scale;
+            if (lookedAt) {
+                OwnCreatures.SeeTargetAtDeath(
+                    creature, dying.position + new Vector3(update.Values[4], update.Values[5], 0f)
+                );
+            }
+
+            // It has no health here either, as there, where the blow that killed it did not land here, or has not come
+            // yet: the health that it still had here was taken for health that it has again after a death that it comes
+            // back from at the first step of its death, and a blow of this game's player in it told a death of it once
+            // more (review of cfaf69f)
+            health.hp = 0;
+            if (!lay) {
+                OwnCreatures.AwardJournalKill(health);
+            }
+
+            // One that died there for good, not by a death of its own that its state machines play, dies so here too:
+            // the last of the two drillers of the coral, which have such a death, is killed by the controller of
+            // their fight, which takes that death off the one struck with no health left and kills it, and the
+            // controller here, going into that state at the scene host's word, has no one struck to kill, so that
+            // the driller here only took the blow and fought on. One whose state machines played its death there,
+            // which marked it dead, plays it here too as it is told (see OnOwnCreatureDie): the boss of the shrine of
+            // the bell town, killed here for good at that word, was gone at once, its end and its last strike never
+            // played
+            if (update.Key == 1 && health.hasSpecialDeath) {
+                health.hasSpecialDeath = false;
+                Logger.Info($"[Own creatures] '{place}' died for good there, and so here too");
+            }
+
+            // A death that its state machines play goes on as fast as it went there, and from as many rolls as the
+            // scene host's, and the blow that it died of there, which comes after this word, kills it no more
+            if (update.Key == 0) {
+                if (creature.TryGetComponent<Rigidbody2D>(out var body)) {
+                    body.linearVelocity = new Vector2(update.Values[7], update.Values[8]);
+                    body.gravityScale = update.Values[9];
+                }
+
+                if (update.Amounts.Count > 1) {
+                    SharedDice.RollByName(creature, OwnCreatures.RollName(creature));
+                    SharedDice.SetRollCounts(creature, update.Amounts.GetRange(1, update.Amounts.Count - 1));
+                }
+
+                if (update.Amounts[0] > 0) {
+                    _dyingOfBlow = (player.Id, (uint) update.Amounts[0]);
+                    _diedOfBlows[health] = (player.Id, (uint) update.Amounts[0]);
+                }
+            }
+
+            // Its corpse flies off the way the blow there had it fly, and as far
+            _dyingAsTold = true;
+            try {
+                health.Die(
+                    update.Values.Count > 10 ? update.Values[10] : null, AttackTypes.Generic, NailElements.None, null,
+                    true, lay ? 1f : update.Values[6], false, lay
+                );
+                _creatureEntryLooks.Release(creature);
+            } finally {
+                _dyingAsTold = false;
+                _dyingOfBlow = null;
+            }
+
+            return;
+        }
+
+        // How the try of the player of that game went at a moment of the fight where each player has their own, of
+        // which one success is everyone's (see CoopSave.OwnTries)
+        if (update.PartCount == OwnTryPart) {
+            TakeTry(player, creature, update);
+            return;
+        }
+
+        // Where its walk is in the scene host's game as it comes to see a player or no longer does, or turns to face
+        // one, which is no step of a state machine (see CoopSave.OwnWalks)
+        if (update.PartCount == OwnWalkPart) {
+            TakeOwnWalk(player, creature, update);
+            return;
+        }
+
+        // A step into a move that a thing of the scene host's player set off there tells what the checks of what the
+        // player has on in it found there (see CoopSave.OwnToolChecks)
+        if (update.PartCount is 0 or OwnStruckPart or OwnHostStruckPart) {
+            NoteToolChecks(creature, update, update.StateName, 0);
+        }
+
+        // One that comes while steps of the scene host's before it wait for the creature here to play its move through
+        // waits behind them, as it came, whatever takes it then: a step, what a step did there, a hurt of a player,
+        // a catch, a strike back or a pick (see KeepsForAfterMove; review of 06e0bad: a hurt that came was looked at
+        // in the move before here, and let go of), and whichever state machine of the creature or of a part of it it
+        // is of, as one of them tells another what to do there, in the order that they took their steps. The silk
+        // boss, still turning here in the state machine of its moves, which kept the step there into its next attack
+        // for after the turn, took the step there of the state machine of its attacks into its cast of the web at
+        // once, which the other had told it there as it went into that attack: the turn here then ended into its
+        // rest, whose look took the place of the cast, and the boss waited in its lift for a moment of the cast that
+        // never came, until it was set on 10 s later (the user's log of 11-23, 20:07:35.097 to 20:07:45.433; USER
+        // "这个丝母闪来闪去"). Not one for a state machine that waits for the answer to a blow of this game's
+        // player, which is looked at as it comes against what the blow set off here (see AwaitsLocalBlow): the word
+        // that the scene host's game is through with the blow, which goes at once, went past the steps there from
+        // before the blow, which waited behind the move, and these were then taken over what the blow set off here,
+        // and its answer played that again from its start (review of 1397e10). Nor the word that another player struck
+        // it free of the local player, which is of the move that it plays here (see CoopSave.OwnStruckFree)
+        if (!_takingStepsAfterMove &&
+            update.PartCount is not (OwnEmptiedPart or OwnStrikeDonePart or OwnStruckFreePart) &&
+            PlaysMoveThrough(creature) is { } waiting &&
+            (MachineKeys.FindOn(creature, update.FsmName) is not { } its || !AwaitsLocalBlow(its.Fsm))) {
+            var afterMove = _stepsAfterMove[waiting];
+            afterMove.Add((player, update));
+            Logging.SceneHandoffTrace.Record("after-move", update, player.Id);
+            Logger.Info(
+                $"[Own creatures] '{place}' went to '{update.StateName}' of '{update.FsmName}' in " +
+                $"{player.Username}'s game (part {update.PartCount}), which waits behind " +
+                $"{afterMove.Count - 1} step(s) of that game until its move in '{waiting.Name}' is through here"
+            );
+            return;
+        }
+
+        // A part of its own caught the player of that game, which plays the catch by itself
+        if (update.PartCount == OwnCatchPart) {
+            TakeWhatStepDid(update, () => TakeOwnCatch(player, creature, update));
+            return;
+        }
+
+        // It struck back at a blow of the player of that game that it blocked there, which that game plays by itself
+        if (update.PartCount == OwnStrikeBackPart) {
+            TakeWhatStepDid(update, () => TakeOwnStrikeBack(player, creature, update));
+            return;
+        }
+
+        // It hurt a player there, which it plays here too, where it is (see CoopSave.OwnHits)
+        if (update.PartCount is OwnHitPart or OwnHostHitPart) {
+            TakeWhatStepDid(update, () => TakeOwnHit(player, creature, update));
+            return;
+        }
+
+        // Something outside it told it to go on there, which it is told here too (see CoopSave.OwnTells)
+        if (update.PartCount == OwnTellPart) {
+            TakeOwnTell(player, creature, update);
+            return;
+        }
+
+        // It went on in a move that the game of the player it acts on leads (see CoopSave.OwnLedMoves)
+        if (update.PartCount == OwnLedStepPart) {
+            TakeLedStep(player, creature, update);
+            return;
+        }
+
+        // The player of that game struck it free of the player it holds: their game lets them go (see
+        // CoopSave.OwnStruckFree)
+        if (update.PartCount == OwnStruckFreePart) {
+            TakeStruckFree(player, creature, update);
+            return;
+        }
+
+        // It told a part of the room there that it picked by where a player is, which it tells here too
+        if (update.PartCount == OwnPickPart) {
+            TakeWhatStepDid(update, () => TakeOwnPick(player, creature, update));
+            return;
+        }
+
+        // Its health came to none there, after which the next blow, of any player, plays here as the game has it
+        if (update.PartCount == OwnEmptiedPart && hasHealth) {
+            TakeOwnEmptied(player, health, update);
+            return;
+        }
+
+        // That game is through with a blow of a player on it, whatever the blow set off there
+        if (update.PartCount == OwnStrikeDonePart) {
+            TakeStrikeDone(player, update);
+            return;
+        }
+
+        // A step of the scene host's in or before the end of a talk, before the fight here, which the creature here
+        // goes through by itself as this game's player talks to it, but for one to where it waits to be talked to,
+        // which it goes to as well when it is neither there nor in a talk here, or one while this game plays a leap at
+        // its own player or a talk by itself (see CoopSave.OwnTalks, CoopSave.OwnCatches)
+        // One with no state machine of that name here: two words of the user's game found none as Luminary came into
+        // a room, between those of its stick insects, and threw (her log of 11-29, 14:26:35.681)
+        if (MachineOfStep(creature, update) is not { } stepMachine) {
+            Logger.Info(
+                $"[Own creatures] {player.Username}'s game told of '{update.StateName}' of '{update.FsmName}' of " +
+                $"'{place}' (part {update.PartCount}), which has no state machine of that name here"
+            );
+            return;
+        }
+
+        var fsm = stepMachine.Fsm;
+
+        // One that each game runs by itself here from the end of a boss on goes as this game's player plays it, and a
+        // step of the scene host's, whose end began later there, is of that game's player (see
+        // OwnCreatures.BeginsEachGamePart)
+        if (OwnCreatures.RunsInEachGame(fsm.FsmComponent)) {
+            Logger.Info(
+                $"[Own creatures] '{place}' went to '{update.StateName}' of '{fsm.Name}' in {player.Username}'s " +
+                "game, which each game runs by itself for its own player here"
+            );
+            return;
+        }
+
+        // The answer of the scene host's game to a blow of this game's player that set it off on a way of its own here:
+        // what that game takes from then on comes after the blow there (see AwaitsLocalBlow), whatever takes this one
+        // (review of 45dad32: one that came in a leap was kept for its end, and the wait went on). One to an earlier
+        // blow comes from before this one there, and is let go of as such, or found among the steps that it took here
+        // (review of f2a55f9: the answer to the first of two blows let go of the wait for the second, and the steps of
+        // that game from before the second played over what it set off here)
+        if (update.PartCount == OwnStruckPart && IsLocalPlayersBlow(player, update) &&
+            _awaitedBlows.TryGetValue(fsm, out var awaited) && awaited.Strike == update.Sequence) {
+            _awaitedBlows.Remove(fsm);
+            DiagAwaitEnded(fsm, "answered");
+            _stepsBeforeBlow.Remove(fsm);
+        }
+
+        if (_stepsHeldInMove.TryGetValue(fsm, out var deferred)) {
+            var older = deferred.Host.Id == player.Id && deferred.Step.FlagValues.Count == 1 &&
+                        update.FlagValues.Count == 1
+                ? unchecked(update.FlagValues[0] - deferred.Step.FlagValues[0]) < 0
+                : update.CameAt < deferred.Step.CameAt;
+            if (older) {
+                return;
+            }
+
+            _stepsHeldInMove.Remove(fsm);
+        }
+
+        var toTalk = GoesToTalkAsThere(player, fsm, update);
+        if (!toTalk && (LetsGoOfSceneHostsTalk(player, fsm, update) || KeepsForOwnLeap(player, fsm, update))) {
+            return;
+        }
+
+        // Defer sibling state machines as well as parts while a grab holds the local player.
+        if (OwnCreatures.Owning(creature) is { } owner &&
+            (OwnCreatures.IsPart(creature) && InOwnLeap(owner) || HoldsAPlayer(owner))) {
+            _stepsHeldInMove[fsm] = (player, update);
+            _waysThrough.Remove(fsm);
+            Logger.Info(
+                $"[Own creatures] '{place}' went to '{update.StateName}' of '{fsm.Name}' in {player.Username}'s " +
+                "game, while its creature plays a move here by itself, and goes on as the creature tells it here " +
+                "until it is through"
+            );
+            return;
+        }
+
+        // One into a state that the creature here is past for good, like its coming out, which a game that called its
+        // wave out a moment sooner has it through already, is let go of, and the creature goes on from where it is
+        // (USER 12-01 "我出场了凭啥房主可以再放回去": the ones of the last two waves came out twice, one of them put 13.0
+        // back to where it came in, as the steps here that would have answered the scene host's had gone out of its
+        // last ones, at the blows of this game's player)
+        if (!toTalk && update.PartCount != OwnToldPart && IsPast(fsm, update)) {
+            TakeWhomItGoesAfter(player, creature, update);
+            Logger.Info(
+                $"[Own creatures] '{place}' went to '{update.StateName}' of '{fsm.Name}' in {player.Username}'s " +
+                $"game, which it is past here, in '{fsm.ActiveStateName}', where it goes on"
+            );
+            return;
+        }
+
+        // One that the scene host's game took before it had a blow of this game's player that set it off on a way of
+        // its own here is let go of (see AwaitsLocalBlow), and leaves the steps that it took here as they are, among
+        // which the answer finds the one that the blow set off, as the blow turns the creature there into that way as
+        // well. One into a state from which no blow turns it into that way is its way there, which the blow, coming
+        // later, leaves as it is: it is taken at once, and the wait ends, as what the blow set off here was behind the
+        // scene host's creature (USER 11-22 "这个等反应连晕倒起来都能扣下吗，这个优先级怎么看都不对吧", "那如果在这期间出
+        // 招了，是不是你出招也会扣下"). The map seller that the user struck in her stun at 16:42:26.849, woken there by
+        // Luminary's blow, lay in it here until 27.846, as her waking came at 27.038 and her next move after it, which
+        // struck Luminary there at 27.268 (the user's log and Luminary's of 11-22)
+        if (update.PartCount != OwnToldPart && AwaitsLocalBlow(fsm) && !HasOwnStep(fsm, update)) {
+            var into = _awaitedBlows[fsm].Into;
+            if (CanTurnInto(fsm, update.StateName, into)) {
+                _stepsBeforeBlow[fsm] = (player, update);
+                Logger.Info(
+                    $"[Own creatures] '{place}' went to '{update.StateName}' of '{fsm.Name}' in {player.Username}'s " +
+                    "game before that game had the blow of this game's player that set it off on a way of its own " +
+                    "here, which it goes on with"
+                );
+                return;
+            }
+
+            _awaitedBlows.Remove(fsm);
+            DiagAwaitEnded(fsm, "overtaken by host step");
+            _stepsBeforeBlow.Remove(fsm);
+            Logger.Info(
+                $"[Own creatures] '{place}' went to '{update.StateName}' of '{fsm.Name}' in {player.Username}'s " +
+                $"game before that game had the blow of this game's player that set it off into '{into}' here, " +
+                "into which no blow turns it from there, and takes the step"
+            );
+        }
+
+        // A step at a blow of another player on a thing that takes blows by itself waits for the replay of the blow
+        // here, and so does every one after it (see CoopSave.OwnBlowSteps), also as the creature is set onto the scene
+        // host's latest, after which the replays that waited for its move are made (review of 638a2ec: walked in,
+        // the step counted the blow, and the replay counted it again)
+        if (update.PartCount != OwnToldPart && WaitsForReplayedBlow(player, fsm, update)) {
+            return;
+        }
+
+        var transform = creature.transform;
+        var there = new Vector3(update.Values[0], update.Values[1], transform.position.z);
+        var found = TakeOwnStep(fsm, update, out var newest, resumingLeap);
+
+        // One that it gets to here by itself is kept until it gets there (see below). The steps of the scene host's
+        // before this one that it was to get to by itself, and has not, are taken first, as they came, before this one
+        // tells whom it goes after and that its fight is on, and one that it played here already is past them (see
+        // TakeKeptSteps; review of a0d1558: whom the last kept step went after stood, and the first step into the
+        // fight, kept, ran the talk on the way), but while it is still on its way to them, as it plays its move
+        // through, which this one waits for (see KeepsForAfterMove). Not in a move that another player's game leads,
+        // where it goes on by the scene host's steps only (see HoldsInLedMove). Nor one that a blow there cut short the
+        // state for that it is in here too (see CutShortThere)
+        var keeps = found == null && update.PartCount != OwnToldPart && !_takingKeptSteps && !_settingOntoLatest &&
+                    !_ledMoves.ContainsKey(fsm) && !CutShortThere(fsm, update) &&
+                    ReachesQueuedStep(fsm, update);
+        if (found != null && !_takingKeptSteps) {
+            _keptOwnSteps.Remove(fsm);
+        } else if (found == null && !keeps) {
+            if (KeepsForAfterMove(player, fsm, update)) {
+                return;
+            }
+
+            if (!_takingKeptSteps && !_settingOntoLatest && update.PartCount != OwnToldPart &&
+                WaitsForSiblingStep(fsm, player, update)) {
+                if (IsAtOthersBlow(player, update)) {
+                    _blowsAsThere.Record(fsm, BlowOf(player, update));
+                }
+                KeepOwnStep(fsm, player, update);
+                return;
+            }
+
+            TakeKeptSteps(fsm);
+        }
+
+        // The step is taken, or was played here already, and the fight of the creature is on here, but for one to
+        // where it waits to be talked to: a way into it from the talk here runs none of the talk, and nothing of a talk
+        // is looked at for it after (see CoopSave.OwnTalks)
+        var intoFight = !keeps && !toTalk && _fightsOn.Add(fsm);
+
+        TakeWhomItGoesAfter(player, creature, update);
+
+        // The health that it has there, for a member who has just come in
+        if (update.Values.Count > OwnHealthValue && hasHealth) {
+            OwnLosses.PutBack(health, (int) update.Values[OwnHealthValue]);
+
+            // And the deaths that it came back from there, from which the next is counted here as there: a death of
+            // it by the blow of this game's player was told by a number that the scene host's game played already
+            if (update.Sequence > 0) {
+                Logger.Info(
+                    $"[Own creatures] '{place}' died {update.Sequence} time(s) in {player.Username}'s game before"
+                );
+                OwnCreatures.SetDeaths(creature, update.Sequence);
+            }
+
+            OwnThreads.TookHealth(creature);
+        }
+
+        if (found is { } took) {
+            if (update.PartCount == OwnToldPart) {
+                // This machine already played its entry. Only machines without their own snapshot still need updating.
+                SharedDice.RollByName(creature, OwnCreatures.RollName(creature));
+                SharedDice.SetRollCountsAtJoin(creature, fsm, update.Amounts, matchedEntry: true);
+            }
+
+            // Played here already, from a blow that came here at another moment: where it is and the way it faces are
+            // its own, until it next waits for a step of the scene host's. What the scene host's game rolled and told
+            // on its way there between the blow here and the blow there, this one never does, as the blow stopped it
+            // before: it goes on from as many as there, and so do the steps that it took since, so that what comes
+            // after the blow rolls the same in every game (USER 11-17 "然后后面得泥石流，战吼，都是统一的")
+            if (took.OwnWay) {
+                var ahead = SharedDice.CountsAheadOf(fsm, update.Amounts, took.Counts);
+                if (ahead.Count > 0) {
+                    SharedDice.RollByName(creature, OwnCreatures.RollName(creature));
+                    SharedDice.SetRollCounts(creature, SharedDice.AddCounts(SharedDice.RollCounts(creature), ahead));
+                    AddToOwnWays(creature, ahead);
+                }
+
+                Logger.Info(
+                    $"[Own creatures] '{place}' went to '{update.StateName}' of '{fsm.Name}' in {player.Username}'s " +
+                    $"game, which it played here already, as a blow or a hurt set it off, {ahead.Count / 2} kinds " +
+                    "of rolls later there"
+                );
+                return;
+            }
+
+            // Where it stood as it took the step is its own: a creature is put where the scene host's is only as it
+            // makes a move, which a step that the others wait for tells, and goes on from there by itself, as fast as
+            // there, through its knockbacks, flights and landings (USER 11-18 "不如位置校准只在出招时做", "因为出招的时候
+            // 必定携带位置信息"). A member who has just come in is put where it is there, wherever their own is (review),
+            // by where it is here now, as the word tells where it is there now: it took the step before the state
+            // moved it. The silk boss, which its sleep puts down below the room, was put as far again down and to the
+            // left, 21.4, and rose there as its fight began once that game ran the room (the user's log of 11-22,
+            // 20:44:54.061; USER "我是说我们后来又打了一次丝母，点开战之后丝母在左下角出现"), and a member who came in
+            // on it after was put twice as far (42.8, Luminary's log, 20:47:06.595)
+            var off = there - (update.PartCount == OwnToldPart ? transform.position : took.Place);
+            off.z = 0f;
+            if (update.PartCount == OwnToldPart && MakesMoves(fsm)) {
+                Logger.Info(
+                    $"[Own creatures] '{place}' is in '{update.StateName}' as in {player.Username}'s game, which " +
+                    $"this member has just come into, {off.magnitude:F1} away from where it is there, and is moved " +
+                    "by that"
+                );
+                transform.position += off;
+                if (CombatSurvey.Enabled) {
+                    CombatMetrics.Sample("position_correction_units", SurveyLocation(fsm, update.StateName),
+                        "entry", off.magnitude);
+                }
+                MoveOwnSteps(creature, off);
+            } else if (off.magnitude > OwnCreatureDrift) {
+                Logger.Info(
+                    $"[Own creatures] '{place}' went to '{update.StateName}' as in {player.Username}'s game, " +
+                    $"{off.magnitude:F1} away from where it did there, and goes on from where it is to its next move"
+                );
+            }
+
+            // A member who has just come in: its walk goes on where the scene host's walks now, rather than from the
+            // fresh start that the room gave it as it came in, which took it to the same step within a few frames
+            // (review), and so do its picks at random from what the scene host's kept, where it has none, and so does
+            // what the state works with there, as at a step that it takes as it comes (see PutAtSceneHostsStep): the
+            // creature it fights, if it fights the room's creatures (see CoopSave.OwnFighters), and the point of its
+            // round that a flyer makes for, which its own picked anew from the start of the round
+            if (newest && update.Values.Count > OwnHealthValue) {
+                using var reader = new BinaryReader(new MemoryStream(update.Bytes));
+                ToldValues.Read(reader).ApplyTo(fsm);
+                SharedDice.PutPastPicks(reader, fsm);
+                SharedDice.SetBounces(creature, reader.ReadInt32());
+                SkipChildPicks(reader);
+                GamePatcher.PutWalk(reader, creature);
+                LetPutBack(PutSwitches(fsm, update), true);
+            }
+
+            var leftThere = update.PartnerKey.Length > 0 ? update.PartnerKey : update.LeftThere;
+            if (ToldValues.InheritedTargetsAt(fsm, leftThere, update.StateName,
+                    newest && update.PartCount != OwnToldPart, LooksAtPlayersAtTimes) is { Count: > 0 } targets) {
+                using var reader = new BinaryReader(new MemoryStream(update.Bytes));
+                ToldValues.Read(reader).ApplyTo(fsm, targets);
+            }
+
+            // Turned to the player as the state started, by itself here a moment before the word of it came, and they
+            // were on its other side there: it turns round, and goes the other way with it. A step of the scene host's
+            // that it takes as it comes may take it on at once through states that do nothing, before the words of
+            // those come, the choice of whom its next move goes after among them: the boss with the whirl, which went
+            // after Luminary here for that moment, whirled off away from the user, and was 16 from where it was in her
+            // game as it caught them (the user's log of 11-29, 21:08:52.617)
+            if (newest && update.PartCount != OwnToldPart && update.Part != ThrownThings.NoPlayer &&
+                took.Side * update.Values[OwnBesideValue] < 0f && MovesAt(fsm, update) &&
+                TurnsToThePlayerOnce(fsm.ActiveState)) {
+                TurnTo(creature, fsm.ActiveState, -transform.localScale.x);
+                Logger.Info(
+                    $"[Own creatures] '{place}' turned in '{update.StateName}' of '{fsm.Name}' to the player " +
+                    $"{took.Side:F1} across from it here, who is {update.Values[OwnBesideValue]:F1} across from it in " +
+                    $"{player.Username}'s game, and turns round"
+                );
+            } else if (newest && took.Looks && !IsAuxiliaryStep(fsm, update) && !TurnsByItself(creature, update) &&
+                       !Mathf.Approximately(took.Facing, update.Values[2]) &&
+                       Mathf.Approximately(transform.localScale.x, took.Facing)) {
+                // Facing the way it faced there as it took the step, when that is the step it is at and the state has
+                // not turned it here since: it faced the player it went after where this game has them. A state that
+                // turns it as it starts, toward the player it goes after, was turned back to the facing it had before,
+                // which the word tells, and turned again at the next step that came (review). The speed that the state
+                // gave it the way it faced turns with it: turned alone, a flying pilgrim charged on backwards the way
+                // it had set off here, 7.5 to the right, as Luminary's charged 7.3 to the left, and died 18.9 from
+                // where it died there (the user's log of 12-01, 21:23:25.720)
+                Logger.Info($"[Own creatures] '{place}' faces the way it does in {player.Username}'s game");
+                TurnTo(creature, fsm.ActiveState, update.Values[2]);
+            }
+
+            if (update.PartCount == OwnToldPart && MakesMoves(fsm)) FinishInitialCreatureLook(creature, update);
+
+            return;
+        }
+
+        // A step that it gets to by itself from where it is, a moment behind, as fast and as far as there, does not
+        // move it there before it does (USER 11-18 "不如位置校准只在出招时做"): put there as the step came, a stunned
+        // knight was put down where the scene host's had landed while it was still in the air here (the user's log,
+        // 20:42:05.971, 3.1 away). A member who has just come in is put where it is there, wherever their own is. The
+        // step is kept until it gets there (see KeepOwnStep)
+        if (keeps) {
+            Logger.Info(
+                $"[Own creatures] '{place}' went to '{update.StateName}' of '{fsm.Name}' in {player.Username}'s " +
+                $"game, which it gets to here by itself from '{fsm.ActiveStateName}'"
+            );
+            KeepOwnStep(fsm, player, update);
+            return;
+        }
+
+        // At a blow of another player, whose replay here comes after it, and sets this state machine off no more (see
+        // CoopSave.OwnBlowSteps)
+        if (IsAtOthersBlow(player, update)) {
+            _blowsAsThere.Record(fsm, BlowOf(player, update));
+        }
+
+        if (PassedOnItsWay(fsm, update)) {
+            Logger.Info(
+                $"[Own creatures] '{place}' skips '{update.StateName}' of '{fsm.Name}' from " +
+                $"{player.Username}'s game and keeps going from '{fsm.ActiveStateName}'"
+            );
+            return;
+        }
+
+        // Put where the scene host's was as it makes a move, if it is far from there; a state machine that makes no
+        // move of it leaves it where it is, and so does a step that a blow set off there (see StaysWhereItIs). What a
+        // blow set off there plays here as the creature's own, but for the moment that the game stands still, which is
+        // the feel of the blow of the player who struck, unless every game stands still for it, as for a parry (see
+        // CoopHits.TakesAnothersBlow), and which this game plays when that player is its own: the knight a moment
+        // behind here, still on its way to the guard that parried a blow of this game's player there (review)
+        _waysThrough.Remove(fsm);
+        var from = fsm.ActiveStateName;
+
+        // What is left of a way of its own here goes on in this frame first, as it would, and then it is put where the
+        // scene host's is (see PlayOnInAFrame), but for a member who has just come in
+        var playedOn = update.PartCount == OwnToldPart ? [] : PlayOnInAFrame(fsm, update.StateName);
+
+        // A member who has just come in finds it in the state that it is in there already: it stays in it, rather than
+        // go out of it and back by a way round. The automatons of the understore, asleep, each went through the push
+        // of a blow and back ('Hit Right' of 'Recoil Bounce', which sets it going at 5 to the right), as Luminary's
+        // game was told for the user, who had come in, and slid 65 to 190 away until their wave called them out
+        // (the user's log of 12-01, 22:19:59.402)
+        var settled = resumingLeap && CreatureMotion.AlreadySettled(fsm.ActiveStateName, update);
+        var inItAlready = settled || update.PartCount == OwnToldPart && fsm.ActiveStateName == update.StateName;
+        var way = inItAlready ? null : WayInto(fsm, update.StateName);
+
+        // A grab takes it from wherever it is, but for where it lies away, which it comes out of first (see WalkInto)
+        if (way != null && LiesSoon(fsm.ActiveState) && IsGrabState(fsm, fsm.GetState(update.StateName)) &&
+            !Array.Exists(fsm.ActiveState.Transitions, each => each.EventName == way.Name)) {
+            way = null;
+        }
+
+        if (way != null) {
+            _tellsTaken[fsm] = (way.Name, Time.unscaledTime, true);
+        }
+
+        var moves = MovesAt(fsm, update);
+        var away = Vector2.Distance(transform.position, there);
+
+        // Drawn to the character of the player who extracts from it, of an extraction that the step goes into
+        FollowExtractAsTold(player, fsm, update);
+        var stays = PutAtSceneHostsStep(
+            fsm, update, settled || StaysWhereItIs(fsm, update), checkLanding: true, shiftHistory: true
+        );
+        if (!inItAlready) {
+            _ownSteps.Remove(fsm);
+        }
+
+        OwnCreatures.SceneHostsStep = (fsm, update.StateName);
+        _stepsHost = player.Id;
+
+        // Where it turns to the player that it goes after and how far it has them is the scene host's game's too
+        SeeTargetAsTold(fsm, update);
+        CoopHits.TakesAnothersBlow = update.PartCount == OwnHostStruckPart ||
+                                     update.PartCount == OwnStruckPart && !IsLocalPlayersBlow(player, update);
+        _waySkipsTalk = intoFight || toTalk;
+        try {
+            if (way != null) {
+                // It goes on again as the scene host's did as it gets to the step, as on a way through the states
+                // between (see WalkInto): a state that finishes into the step does what it does on the way, and a hand
+                // of a boss worked out there again where to strike by where this game has the player
+                _wayInStep = update;
+                fsm.Event(way);
+            } else if (settled) {
+                Logger.Info($"[CombatFlow] leap-settled object='{place}' fsm='{fsm.Name}' state='{from}'");
+            } else if (inItAlready) {
+                LetPutBack(PutSwitches(fsm, update), true);
+                Logger.Info(
+                    $"[Own creatures] '{place}' is in '{update.StateName}' of '{fsm.Name}' as in " +
+                    $"{player.Username}'s game, which this member has just come into, and stays in it"
+                );
+            } else {
+                WalkInto(fsm, update);
+            }
+        } finally {
+            OwnCreatures.SceneHostsStep = null;
+            _wayInStep = null;
+            _waySkipsTalk = false;
+            CoopHits.TakesAnothersBlow = false;
+            OwnCreatures.SeeTargetHere();
+        }
+
+        // A creature that came out on the way here may have been given its health anew by it, like a crawler that a boss
+        // calls out
+        if (hasHealth && update.Values.Count > OwnHealthValue) {
+            OwnLosses.PutBack(health, (int) update.Values[OwnHealthValue]);
+        }
+
+        // A state between that does its part over a while finishes into the step after this, as the step of the scene
+        // host's that it is (see OnOwnCreatureStep)
+        var through = way != null && fsm.ActiveStateName != update.StateName &&
+                      fsm.ActiveState is { Transitions: [var only] } && only.EventName == FsmEvent.Finished.Name &&
+                      only.ToState == update.StateName;
+        if (through) {
+            _waysThrough[fsm] = update;
+        }
+
+        // A member who has just come in: shown or out of sight as it is there, as the states that show it and hide it
+        // made it there, which the way here leaves out in the part of its state machine that the step goes round in
+        // (see WalkInto). The map seller, whom a member came in on in a spar, stayed out of sight for them until she
+        // next came back from a leap (review of 3d2f970)
+        if (update.PartCount == OwnToldPart && creature.TryGetComponent<Renderer>(out var look) &&
+            look.enabled != (update.Values[OwnShownValue] > 0f)) {
+            look.enabled = !look.enabled;
+            Logger.Info(
+                $"[Own creatures] '{place}' is {(look.enabled ? "shown" : "out of sight")} as in {player.Username}'s " +
+                "game, which this member has just come into"
+            );
+        }
+
+        Logging.SceneHandoffTrace.Record(
+            _takingKeptSteps || _takingStepsAfterMove ? "replay-result" : "step-result",
+            update, player.Id, before: from, after: fsm.ActiveStateName
+        );
+        if (update.PartCount == OwnToldPart && moves) FinishInitialCreatureLook(creature, update);
+
+        var how = way != null ? $"by '{way.Name}'" + (through ? $", on its way through '{fsm.ActiveStateName}'" : "")
+            : _wayInStates.Count > 0 ? $"through '{string.Join("', '", _wayInStates)}'"
+            : "straight";
+        var on = playedOn.Count > 0 ? $"on through '{string.Join("', '", playedOn)}' in this frame, then " : "";
+        Logger.Info(
+            $"[Own creatures] '{place}' goes from '{from}' {on}to '{update.StateName}' {how} as in " +
+            $"{player.Username}'s game" +
+            (update.PartCount is OwnStruckPart or OwnHostStruckPart ? " at a blow there" : "") + ", where it " +
+            $"{(moves && !stays ? "was there" : "is here")}, {away:F1} away" +
+            (KeepsItsPlace(fsm, update) ? ", as its move puts it at a place of its own" : "") + BesideAsTold(update)
+        );
+    }
+
+    /// <summary>
+    /// Resolves the exact active component before checking its state, including the Last Judge's co-op-only hop.
+    /// </summary>
+    private static PlayMakerFSM? MachineOfStep(GameObject creature, CoopSaveUpdate step) {
+        var machine = MachineKeys.FindOn(creature, step.FsmName);
+        if (machine?.Fsm is not { } fsm) {
+            return null;
+        }
+
+        if (fsm.GetState(step.StateName) != null ||
+            step.StateName is LastJudgeBackHop.CoopAntic or LastJudgeBackHop.CoopHop &&
+            LastJudgeBackHop.IsControl(fsm) && LastJudgeBackHop.EnsureStates(fsm) != null) {
+            return machine;
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Whether the blow of another player than the scene host's that set off a step of the scene host's (see
+    /// <see cref="OwnStruckPart"/>) was this game's player's.
+    /// </summary>
+    /// <param name="sceneHost">The scene host, whose step it is.</param>
+    /// <param name="update">The step.</param>
+    private static bool IsLocalPlayersBlow(ClientPlayerData sceneHost, CoopSaveUpdate update) {
+        return HeroController.SilentInstance is { } hero &&
+               ThrownThings.FigureOf?.Invoke((ushort) update.Key, sceneHost.Id) == hero.gameObject;
+    }
+
+    /// <summary>
+    /// Has a creature that every game runs by itself, as it starts a step that another game took, look at the player
+    /// that it goes after where that game had them (see OwnCreatures.TargetThere): as it makes a move, where they stood
+    /// there, so that a move made from a little elsewhere comes at them all the same, or, where it stands on another
+    /// side of that place here, as far beside it as there, as its move goes the way that it went there. One whose move
+    /// takes it to a place of its own, or that puts something where they are, looks where they stood all the same (see
+    /// KeepsItsPlace, PlacesByPlayer). At a blow, a catch, a strike back or what something outside it told it, which
+    /// plays where it is or where it was put, beside it, so that it falls the way that it fell there. What it sets off
+    /// of the room as it starts the step looks where they stood there (see OwnCreatures.TargetStood).
+    /// </summary>
+    /// <param name="fsm">The state machine of the creature that starts the step.</param>
+    /// <param name="step">The step.</param>
+    private void SeeTargetAsTold(Fsm fsm, CoopSaveUpdate step) {
+        if (step.Part == ThrownThings.NoPlayer) {
+            return;
+        }
+
+        var here = fsm.GameObject.transform.position;
+        var beside = new Vector3(step.Values[OwnBesideValue], step.Values[OwnBesideValue + 1], 0f);
+        var stood = new Vector3(step.Values[0], step.Values[1], here.z) + beside;
+        var seen = here + beside;
+        if (step.PartCount == 0 && MovesAt(fsm, step)) {
+            seen = KeepsItsPlace(fsm, step) || PlacesByPlayer(fsm.GetState(step.StateName))
+                ? stood
+                : OwnCreatures.OnTheSideTold(here, stood, beside);
+        }
+
+        OwnCreatures.SeeTargetThere(fsm.GameObject, seen, stood);
+    }
+
+    /// <summary>
+    /// Where a step that another game took says that the player that its creature goes after was beside it, for the
+    /// log, or nothing for one that went after no one.
+    /// </summary>
+    /// <param name="step">The step.</param>
+    private static string BesideAsTold(CoopSaveUpdate step) {
+        return step.Part == ThrownThings.NoPlayer
+            ? ""
+            : $", the player it goes after {step.Values[OwnBesideValue]:F1}, " +
+              $"{step.Values[OwnBesideValue + 1]:F1} from it there";
+    }
+
+    /// <summary>
+    /// Puts a creature that every game runs by itself where the scene host's was as it took a step, turned the way it
+    /// was turned there, going as fast and falling as it fell there, with the rolls and the song that it took the step
+    /// with, with what its picks at random kept of their past picks there (see SharedDice.PutPastPicks), with what the
+    /// state that its state machine left worked with there, and with its walk where it was there (see
+    /// GamePatcher.PutWalk). One that stays where it is (see <see cref="StaysWhereItIs"/>) is neither put there nor
+    /// leant as there, but faces as there. A state machine that makes no move of it, like the count of the knight's
+    /// stun, takes the step where the creature is here, and so does a step that a blow of another player than the scene
+    /// host's set off there (see <see cref="MovesAt"/>), but turned as there, as its move goes the way it faces: the
+    /// conductor that a slash of the user's from below set off into its call drew back to the right here and to the
+    /// left there, 5.1 apart, as each game had the user on another side of it before (both logs of 11-29,
+    /// 20:31:44.168). Not one that walks by itself, which goes on the way it walks.
+    /// </summary>
+    /// <param name="fsm">The state machine that takes the step.</param>
+    /// <param name="update">The step.</param>
+    /// <param name="stays">Whether the creature stays where it is.</param>
+    /// <param name="checkLanding">Whether to block a pose that would overlap the local player.</param>
+    /// <param name="shiftHistory">Whether to move recorded step positions with the creature.</param>
+    private bool PutAtSceneHostsStep(
+        Fsm fsm, CoopSaveUpdate update, bool stays, bool checkLanding = false, bool shiftHistory = false
+    ) {
+        GoOnFromCheck(fsm);
+        var creature = fsm.GameObject;
+        using var reader = new BinaryReader(new MemoryStream(update.Bytes));
+        var worked = ToldValues.Read(reader);
+        SharedDice.PutPastPicks(reader, fsm);
+        SharedDice.RollByName(creature, OwnCreatures.RollName(creature));
+        SharedDice.SetBounces(creature, reader.ReadInt32());
+        ReadChildPicks(reader, fsm, update);
+        if (MovesAt(fsm, update)) {
+            // The walk first: the game's own steps of it turn the creature and set it going, which the rest then puts
+            // as it was there
+            GamePatcher.PutWalk(reader, creature);
+            var transform = creature.transform;
+            if (TurnsByItself(creature, update)) {
+                Logger.Info(
+                    $"[Own creatures] '{OwnCreatures.PlaceOf(creature)}' crawls on here, turned otherwise than the " +
+                    "scene host's, and turns where its ground ends by itself"
+                );
+            } else {
+                var position = new Vector3(update.Values[0], update.Values[1], transform.position.z);
+                var rotation = Quaternion.Euler(0f, 0f, update.Values[3]);
+                var scale = transform.localScale;
+                scale.x = FacingBeforeMove(fsm, update);
+                var blocked = !stays && checkLanding && update.PartCount != OwnToldPart && !IsOfACatch(fsm, update) &&
+                              Catches.WouldTouchTheLocalPlayer(creature, position, rotation, scale);
+                if (blocked) {
+                    stays = true;
+                    if (update.StateName is LastJudgeBackHop.CoopAntic or LastJudgeBackHop.CoopHop &&
+                        LastJudgeBackHop.IsControl(fsm)) {
+                        transform.localScale = scale;
+                    }
+
+                    Logger.Info(
+                        $"[Own creatures] '{OwnCreatures.PlaceOf(creature)}' stays in its current pose for " +
+                        $"'{update.StateName}' of '{fsm.Name}': the scene host's pose would touch the local player"
+                    );
+                } else {
+                    if (!stays) {
+                        var snap = Vector2.Distance(transform.position, position);
+                        if (snap >= DiagSnapDistance) {
+                            Diag.Log(
+                                $"snap to host: '{creature.name}'/'{fsm.Name}' '{update.StateName}' moved {snap:F2}"
+                            );
+                        }
+
+                        if (shiftHistory) {
+                            MoveOwnSteps(creature, position - transform.position);
+                        }
+
+                        transform.SetPositionAndRotation(position, rotation);
+                        if (CombatSurvey.Enabled) {
+                            CombatMetrics.Sample("position_correction_units", SurveyLocation(fsm, update.StateName),
+                                update.PartCount == OwnToldPart ? "entry" : "step", snap);
+                        }
+                    }
+
+                    transform.localScale = scale;
+                }
+                // Its fall too, which a state that the way here left out may have switched off: the knight's choice of
+                // a slash of wind in the air did, and the jump that it was then set into never came down (Luminary's
+                // log of 11-19, 20:39:34.777)
+                if (creature.TryGetComponent<Rigidbody2D>(out var body)) {
+                    body.linearVelocity = new Vector2(update.Values[5], update.Values[6]);
+                    body.gravityScale = update.Values[7];
+                }
+            }
+        } else if (update.PartCount == OwnStruckPart && MakesMoves(fsm) && !IsAuxiliaryStep(fsm, update) &&
+                   !creature.TryGetComponent<Walker>(out _) &&
+                   !creature.TryGetComponent<WalkerV2>(out _) && !TurnsByItself(creature, update)) {
+            var scale = creature.transform.localScale;
+            scale.x = update.Values[2];
+            creature.transform.localScale = scale;
+        }
+
+        if (update.PartCount == OwnToldPart) {
+            SharedDice.SetRollCountsAtJoin(creature, fsm, update.Amounts, matchedEntry: false);
+        } else {
+            SharedDice.SetRollCountsOf(creature, fsm, update.Amounts);
+        }
+
+        SharedDice.SetSong(creature, (int) update.Values[4]);
+        worked.ApplyTo(fsm);
+        return stays;
+    }
+
+    /// <summary>
+    /// Whether a state turns its creature to the player that it goes after as it starts, and not all along.
+    /// </summary>
+    private static bool TurnsToThePlayerOnce(FsmState state) {
+        return Array.Exists(
+            state.Actions,
+            action => action.Enabled && action.GetType().Name.StartsWith("Face", StringComparison.Ordinal) &&
+                      GamePatcher.LooksOnce(action) && GivenAPlayer(action)
+        );
+    }
+
+    /// <summary>
+    /// Turns a creature to a facing (its scale across), and if that turns it round, the speed with it that a state of
+    /// it gave it the way it faced, if the state did.
+    /// </summary>
+    private static void TurnTo(GameObject creature, FsmState state, float facing) {
+        var scale = creature.transform.localScale;
+        var turnsRound = Mathf.Sign(scale.x) != Mathf.Sign(facing);
+        scale.x = facing;
+        creature.transform.localScale = scale;
+        if (turnsRound && Array.Exists(
+                state.Actions,
+                action => action is HutongGames.PlayMaker.Actions.SetVelocityByScale { Enabled: true }
+            ) && creature.TryGetComponent<Rigidbody2D>(out var body)) {
+            body.linearVelocity = new Vector2(-body.linearVelocity.x, body.linearVelocity.y);
+        }
+    }
+
+    /// <summary>
+    /// Whether a creature that every game runs by itself crawls here (see Crawler) turned otherwise than the scene
+    /// host's was as it took a step, or turns now: a crawler turns where its ground ends and goes round its corners by
+    /// itself, as the game has it, which it does here a moment before or after the scene host's. Turned as that one
+    /// was, which had turned at the top of its wall there, it went on the way that it had set off, up the wall
+    /// backwards, its rays looking down the wall behind it, past the top and into the air, and was put back 3.4 at its
+    /// next step (the little blade spider, the user's log of 11-29, 14:43:33.569; USER "这个小蜘蛛感觉有问题",
+    /// "小蜘蛛你就让它自己按照游戏本身的设定到墙头转身呢").
+    /// </summary>
+    private static bool TurnsByItself(GameObject creature, CoopSaveUpdate update) {
+        if (!creature.TryGetComponent<Crawler>(out var crawler)) {
+            return false;
+        }
+
+        var transform = creature.transform;
+        return crawler.IsTurning || crawler.IsCrawling &&
+            (Mathf.Sign(transform.localScale.x) != Mathf.Sign(update.Values[2]) ||
+             Mathf.Abs(Mathf.DeltaAngle(transform.eulerAngles.z, update.Values[3])) > 1f);
+    }
+
+    /// <summary>
+    /// Takes a state machine into a step of the scene host's creature that no way out of its state leads to, the way
+    /// the game goes there: through the states between, each of which does what it does as it is entered and is left
+    /// by the way that leads on, so that what they do on the way is done here too. A boss that a member found in the
+    /// room's hiding place as they came in was set straight into its move, and the states that show it in the room, on
+    /// its way into the fight in the scene host's game, never ran here (USER 11-15 "我刚进房主世界的时候，这个怪是透明的，
+    /// 我看不到但是可以撞我"). Of the part of the state machine that the step goes round in, the first state that it would
+    /// go to is the step itself, and where no way leads on it is set to the step.
+    ///
+    /// Where a creature lies away until it is told on (see <see cref="LiesUntilTold"/>), a round of it ends and the next
+    /// one begins: from there, and from where it goes on to lie by itself, it goes through the states of its next round
+    /// that lead to the step, as they bring it out. A bug of the maggot water that a member who came in found in its
+    /// pool, set straight into its fall as the round goes by way of the pool, hung in the air there, out of touch
+    /// (review of 2b56b7d). Into a catch, which takes it from wherever it is, it comes out first as well.
+    ///
+    /// A creature that has not got up yet (see <see cref="WayUp"/>) gets up as the game has it, in this frame (USER
+    /// 12-03 "房主说现在出A，那就直接一帧里从休息按照游戏逻辑起身做A得了"): the part that the step goes round in is taken without the state that it
+    /// rests in, so that it goes through the rest, where what the rest does as it is entered may get it up, but for its
+    /// looks at where the players are, and on through the states that get it up, every one doing what it does as it is
+    /// entered, with no sound and no shake (see <see cref="EnterQuietOnTheWay"/>), into the step where they come into
+    /// that part, never through a move before it. That it gets up is the scene host's, and the way that it gets up by
+    /// is never by where this game has the players: by its range here, a great reed that a boss calls in with a target
+    /// of its own would have woken and roared, where the scene host's got up by its target (review of 8217605). Where a
+    /// state of its start or its rest does not send it on here by itself, it goes by the shortest way to the step of
+    /// those that the state does not take by what it finds itself (see <see cref="GetsUpBy"/>), by its wake rather than
+    /// by the target that such a reed is given, or a mark of the save of a later round. Set straight from its rest into
+    /// the step, such a reed kept the box that it rests on, which getting up takes away, and its stomps slid along the
+    /// floor instead of landing, put back by up to 38.4 (the user's log of 12-01, 21:25:47.026).
+    /// </summary>
+    private void WalkInto(Fsm fsm, CoopSaveUpdate update) {
+        var step = update.StateName;
+        var lies = LiesSoon(fsm.ActiveState);
+        var up = lies ? null : WayUp(fsm, step);
+        _wayInLoop = up?.Loop ?? LoopOf(fsm, step, false);
+        if (up == null && (lies || !_wayInLoop.Contains(fsm.ActiveStateName))) {
+            _wayInLoop = LoopOf(fsm, step, true);
+        }
+
+        var comesOut = lies && CatchStateOf(fsm, fsm.GetState(step)) != null;
+        _wayInStep = update;
+        _wayInFrom = fsm.ActiveStateName;
+        _wayInStates.Clear();
+        _gettingUpFrom = up?.Rest;
+        var place = OwnCreatures.PlaceOf(fsm.GameObject);
+        if (up is { Rest: var rest }) {
+            Logger.Info(
+                $"[Own creatures] '{place}' has not got up in '{fsm.Name}' here, and gets up from '{rest.Name}' as " +
+                $"the game has it, with no sound and no shake, into '{step}'"
+            );
+        }
+
+        try {
+            for (var i = 0; i < MaxWayInSteps && OwnCreatures.PlaysSceneHostsStep(fsm) &&
+                 !_wayInLoop.Contains(fsm.ActiveStateName); i++) {
+                var at = fsm.ActiveState;
+                var wake = up != null ? FirstStepOfWay(fsm, step, way => GetsUpBy(at, way)) : null;
+                if (wake != null && at == up?.Rest) {
+                    Logger.Info(
+                        $"[Own creatures] '{place}' does not get up from '{at.Name}' of '{fsm.Name}' here by itself, " +
+                        $"and is got up by '{wake.Name}', which it does not find itself"
+                    );
+                }
+
+                var next = wake ?? FirstStepOfWay(fsm, step) ?? (comesOut ? FirstStepOut(at) : null);
+                if (next == null) {
+                    break;
+                }
+
+                fsm.Event(next);
+            }
+
+            if (OwnCreatures.PlaysSceneHostsStep(fsm)) {
+                fsm.SetStateAsItRuns(update.StateName);
+            }
+        } finally {
+            _wayInLoop = null;
+            _wayInStep = null;
+            _gettingUpFrom = null;
+        }
+    }
+
+    /// <summary>
+    /// Where a creature that has not got up yet rests, and the part of its state machine that a step of the scene
+    /// host's goes round in without it, or null for one that is up. It has not got up in one of the states that its
+    /// state machine starts with and goes on through by itself, from state to state as each one finishes, up to the
+    /// first that does not: the rest, where it waits for something to get it up, like a great reed in its web or the
+    /// boss of the falling rocks asleep in its cave. The step is not one of those, it goes round without the rest, and
+    /// every way that the rest may be got up by (see <see cref="GetsUpBy"/>), of which there is one at least, goes into
+    /// that part through states that get it up (see <see cref="GetsUpInto"/>). A state that picks a way at random
+    /// waits for nothing, and a state that a creature waits in as it is up, out of which a way goes into a check or a
+    /// pick, is no rest either: on a way out of it, the stun watch of a boss would have checked its hits by this game's
+    /// own count and set it stunned, and a pilgrim that charges, which sits in its idle as it is up, would have played
+    /// the start of a charge, with the noise that it makes, by this game's own look (review of 8217605); a hunter of
+    /// the coral, whose pick of a throw or a leap comes at the end of the states that it starts with, would have been
+    /// put into its cross over, the one way out of the pick that it does not pick.
+    /// </summary>
+    private static WayUpFrom? WayUp(Fsm fsm, string step) {
+        var start = new HashSet<string>();
+        var rest = fsm.GetState(fsm.StartState);
+        while (rest != null && start.Add(rest.Name) &&
+               Array.Find(rest.Transitions, way => way.EventName == FsmEvent.Finished.Name) is { } finished) {
+            rest = fsm.GetState(finished.ToState);
+        }
+
+        // Its start goes round or leads nowhere, it is up, the step is on its way to the rest, or the rest is a pick
+        if (rest == null || Array.Exists(rest.Transitions, way => way.EventName == FsmEvent.Finished.Name) ||
+            !start.Contains(fsm.ActiveStateName) || start.Contains(step) || Array.Exists(
+                rest.Actions, action => action.GetType().Name.StartsWith("SendRandomEvent", StringComparison.Ordinal)
+            )) {
+            return null;
+        }
+
+        var loop = LoopOf(fsm, step, true, rest.Name);
+        var ways = Array.FindAll(rest.Transitions, way => GetsUpBy(rest, way));
+        return loop.Count > 1 && ways.Length > 0 && Array.TrueForAll(ways, way => GetsUpInto(fsm, way.ToState, loop))
+            ? new WayUpFrom(rest, loop)
+            : null;
+    }
+
+    /// <summary>
+    /// Whether a creature may be got up by a way out of a state that it starts with or rests in, on a way into a step
+    /// (see WalkInto): not by one that the state takes by what it finds itself, but for a look at where the players
+    /// are, like a target of its own or a mark of the save, which it took as it was entered there if it found it, and
+    /// never by one whose action is off (USER 12-03 "改吧", of "不走它自己按存档、按指定目标才会走的路"). Asleep in its
+    /// cave the first time, the boss of the falling rocks takes the ways of its later rounds by marks of the save, and
+    /// the shortest way from its sleep to its fight, a step shorter than its waking, went by one of those, which marks
+    /// a character of the town as killed by it for a player who has not been to the citadel yet (USER "这俩都不在一个
+    /// 地方发生为啥会被你算进去"). A test of the save is no look at where the players are, though it is of the player
+    /// of the game (see LooksAtWhatPlayerHas): taken for one, the ways of those rounds stayed, and the boss went by the
+    /// old shortest way still, and the mother of the moss, met for the first time, came back as one met before, out of
+    /// sight up high, past the start of its fight (review of 4464d3a).
+    /// </summary>
+    private static bool GetsUpBy(FsmState state, FsmTransition way) {
+        return !Array.Exists(
+            state.Actions, action => SendsIn(action, way.EventName) == false && !LooksWherePlayersAre(action)
+        );
+    }
+
+    /// <summary>
+    /// Whether an action looks at where the players are, at what touches it, or at a player that it is given (see
+    /// IsPlayerLook), and not at what the player of the game has (see LooksAtWhatPlayerHas).
+    /// </summary>
+    private static bool LooksWherePlayersAre(FsmStateAction action) {
+        return IsPlayerLook(action) && !LooksAtWhatPlayerHas(action);
+    }
+
+    /// <summary>
+    /// Whether a way out of where a creature rests goes into a part of its state machine through states that get it
+    /// up: at least one, and each with one way on alone, whether it goes on as it finishes, after a while or as it
+    /// lands, like the wake and the roar of a great reed, or the leap out of the stones of the boss of the falling
+    /// rocks, its landing and its roar (see <see cref="WayUp"/>).
+    /// </summary>
+    private static bool GetsUpInto(Fsm fsm, string first, HashSet<string> loop) {
+        var through = new HashSet<string>();
+        var at = fsm.GetState(first);
+        while (at != null && !loop.Contains(at.Name)) {
+            if (!through.Add(at.Name) || at.Transitions is not [var only]) {
+                return false;
+            }
+
+            at = fsm.GetState(only.ToState);
+        }
+
+        return at != null && through.Count > 0;
+    }
+
+    /// <summary>
+    /// Where a creature that has not got up yet rests, and the part of its state machine that a step goes round in
+    /// without it (see <see cref="WayUp"/>).
+    /// </summary>
+    private readonly record struct WayUpFrom(FsmState Rest, HashSet<string> Loop);
+
+    /// <summary>
+    /// Goes on in this frame through what is left here of a way that the scene host's creature did not go, before the
+    /// state machine is put where the scene host's is and set into a step of the scene host's that no way out of its
+    /// state leads to (USER 12-02 "如果非要一招内瞬移到另一个位置，你原本的做法会把后续步骤丢掉，这样不好，就换成一帧内把剩余
+    /// 函数做完，然后再拉到那个位置"): from state to state as each finishes, into states that it gets to only through the
+    /// state that it is in, every one doing what it does as it is entered, with no sound and no shake (see
+    /// <see cref="EnterQuietOnTheWay"/>), until it comes to one whose way on waits for the scene host's step, or that
+    /// finishes into no such state, or from which a way leads into the step. Set straight past them, the lace of the
+    /// tower, whose dive missed the floor here and flashed her away as the scene host's landed, never came out of the
+    /// flash, where her body takes weight and touch again: her next dives went through the floor, and a bounce took her
+    /// off at 45 degrees for 18.7 s (the user's log of 12-01, 20:35:19.823, 20:35:27.663 and 20:35:35.670).
+    /// </summary>
+    /// <param name="fsm">The state machine.</param>
+    /// <param name="step">The state of the step of the scene host's.</param>
+    /// <returns>The states that it went through.</returns>
+    private List<string> PlayOnInAFrame(Fsm fsm, string step) {
+        _playedOn.Clear();
+        if (fsm.ActiveState is not { } from || from.Name == step || WayInto(fsm, step) != null) {
+            return [];
+        }
+
+        _playOn = new PlayOn(fsm, from, step, Entity.Action.FsmReader.StatesOnlyThrough(fsm, from));
+        try {
+            for (var i = 0; i < MaxWayInSteps && fsm.ActiveState is { } at; i++) {
+                var on = Array.Find(at.Transitions, way => way.EventName == FsmEvent.Finished.Name);
+                if (on == null) {
+                    break;
+                }
+
+                fsm.Event(on.FsmEvent);
+
+                // It goes on no further (see PlaysOnInto), or its way on waits for the scene host's step there
+                if (fsm.ActiveState == at) {
+                    break;
+                }
+            }
+        } finally {
+            _playOn = null;
+        }
+
+        return [.. _playedOn];
+    }
+
+    /// <summary>
+    /// Whether a state machine that goes on in a frame through what is left of a way of its own goes on into a state
+    /// (see <see cref="PlayOnInAFrame"/>): as the state that it is in finishes, into one that it gets to only through
+    /// the state that it started from, and that it was not in yet on the way, out of a state from which no way leads
+    /// into the step of the scene host's (see <see cref="WayInto"/>), and so into the step itself neither.
+    /// </summary>
+    private bool PlaysOnInto(PlayOn playOn, FsmState toState) {
+        var fsm = playOn.Fsm;
+        return fsm.LastTransition is { } way && way.EventName == FsmEvent.Finished.Name &&
+               way.ToState == toState.Name && playOn.Only.Contains(toState) && toState != playOn.From &&
+               !_playedOn.Contains(toState.Name) && WayInto(fsm, playOn.Step) == null;
+    }
+
+    /// <summary>
+    /// Whether a state machine goes in this frame through steps that it is behind on, where nothing of its own starts
+    /// that plays over a while, like a leap at this game's player (see PlaysOwnLeap): on what is left of a way of its
+    /// own (see <see cref="PlayOnInAFrame"/>), and on the way to the scene host's latest steps, but at the last of
+    /// them, where it gets to by itself too, and in what that sets off (see <see cref="_lastSteps"/>,
+    /// <see cref="EnterQuietOnTheWay"/>). Review of e1c2f4c: a leap from a step in the middle of those would play here
+    /// at this game's player a whole leap that the scene host's made long before, and the steps after it would wait for
+    /// that leap.
+    /// </summary>
+    private bool CatchesUpInAFrame(Fsm fsm, FsmState toState) {
+        return _playOn != null || _settingOntoLatest && _playingAsIs == 0 && !_atLastStep.Contains(fsm) &&
+               !IsLastStepState(fsm, toState);
+    }
+
+    /// <summary>
+    /// Has a creature that lies away in the scene host's game, or goes on to lie so by itself (see
+    /// <see cref="LiesSoon"/>), come out, through the states of its next round that bring it out (see
+    /// <see cref="FirstStepOut"/>), for a step that comes right after, which every other game's comes out for by itself
+    /// (see <see cref="WalkInto"/>): none of these states is told.
+    /// </summary>
+    private void ComeOut(Fsm fsm) {
+        OwnCreatures.SceneHostsStep = (fsm, "");
+        _wayInLoop = [];
+        _wayInFrom = fsm.ActiveStateName;
+        _wayInStates.Clear();
+        try {
+            for (var i = 0; i < MaxWayInSteps && FirstStepOut(fsm.ActiveState) is { } next; i++) {
+                fsm.Event(next);
+            }
+        } finally {
+            OwnCreatures.SceneHostsStep = null;
+            _wayInLoop = null;
+        }
+
+        Logger.Info(
+            $"[Own creatures] '{OwnCreatures.PlaceOf(fsm.GameObject)}' comes out from '{_wayInFrom}' through " +
+            $"'{string.Join("', '", _wayInStates)}' of '{fsm.Name}'"
+        );
+    }
+
+    /// <summary>
+    /// Whether a creature that every game runs by itself lies away in a state until something outside its state machine
+    /// tells it on, like a bug of the maggot water in its pool: the state puts it out of sight, out of touch or away
+    /// (see <see cref="PutsAway"/>), and none of its actions sends it on.
+    /// </summary>
+    private static bool LiesUntilTold(FsmState state) {
+        return state.Transitions.Length > 0 && state.Actions.Any(PutsAway) &&
+               !state.Actions.Any(
+                   action => action.GetType().Name.StartsWith("SendEvent", StringComparison.Ordinal)
+               ) &&
+               state.Transitions.All(
+                   way => way.EventName != FsmEvent.Finished.Name &&
+                          state.Actions.All(action => SendsIn(action, way.EventName) == null)
+               );
+    }
+
+    /// <summary>
+    /// Whether a creature lies away in a state until it is told on (see <see cref="LiesUntilTold"/>), or goes on to lie
+    /// so by itself, as it finishes.
+    /// </summary>
+    private static bool LiesSoon(FsmState state) => LiesUntilTold(state) || GoesOnInto(state, LiesUntilTold);
+
+    /// <summary>
+    /// Whether an action puts the creature whose state machine runs it out of sight, its renderer off, out of touch, a
+    /// collider of it off or its body one that nothing moves, or away, at a place across that it is given as a number.
+    /// </summary>
+    private static bool PutsAway(FsmStateAction action) {
+        var thing = action switch {
+            HutongGames.PlayMaker.Actions.SetMeshRenderer { active.Value: false } set => set.gameObject,
+            HutongGames.PlayMaker.Actions.SetSpriteRenderer { active.Value: false } set => set.gameObject,
+            HutongGames.PlayMaker.Actions.SetCollider { active.Value: false } set => set.gameObject,
+            HutongGames.PlayMaker.Actions.SetPolygonCollider { active.Value: false } set => set.gameObject,
+            HutongGames.PlayMaker.Actions.SetCircleCollider { active.Value: false } set => set.gameObject,
+            HutongGames.PlayMaker.Actions.SetIsKinematic2d { isKinematic.Value: true } set => set.gameObject,
+            HutongGames.PlayMaker.Actions.SetPosition { x.UseVariable: false } set => set.gameObject,
+            HutongGames.PlayMaker.Actions.SetPosition2d { x.UseVariable: false } set => set.gameObject,
+            _ => null
+        };
+        return thing != null && action.Fsm is { } fsm && fsm.GetOwnerDefaultTarget(thing) == fsm.GameObject;
+    }
+
+    /// <summary>
+    /// The event of the way on of a creature that comes out of where it lies away (see <see cref="LiesUntilTold"/>): the
+    /// one that it is told on by, and after it what the states finish by, or null for a state that does not.
+    /// </summary>
+    private static FsmEvent? FirstStepOut(FsmState state) {
+        var lies = LiesUntilTold(state);
+        return Array.Find(state.Transitions, way => lies || way.EventName == FsmEvent.Finished.Name)?.FsmEvent;
+    }
+
+    /// <summary>
+    /// The states of the part of a state machine that a state goes round in: those that it can go to from the state
+    /// and come back to it from, by the ways out of the states, the state among them.
+    /// </summary>
+    /// <param name="fsm">The state machine.</param>
+    /// <param name="stateName">The state.</param>
+    /// <param name="inOneRound">Whether not by way of where the creature lies away until it is told on, at which the next
+    /// round begins (see <see cref="LiesUntilTold"/>).</param>
+    /// <param name="restingIn">A state that it is not by way of either: where the creature rests until it gets up (see
+    /// <see cref="WayUp"/>).</param>
+    private static HashSet<string> LoopOf(Fsm fsm, string stateName, bool inOneRound, string? restingIn = null) {
+        var lying = inOneRound
+            ? fsm.States.Where(state => state.Name != stateName && LiesUntilTold(state))
+                .Select(state => state.Name).ToHashSet()
+            : [];
+        if (restingIn != null) {
+            lying.Add(restingIn);
+        }
+
+        var sources = new Dictionary<string, List<string>>();
+        foreach (var state in fsm.States) {
+            if (lying.Contains(state.Name)) {
+                continue;
+            }
+
+            // A way out that leads nowhere, which the game's state machines have, leads to no state
+            foreach (var transition in state.Transitions) {
+                if (transition.ToState is not { } to) {
+                    continue;
+                }
+
+                if (!sources.TryGetValue(to, out var list)) {
+                    list = [];
+                    sources[to] = list;
+                }
+
+                list.Add(state.Name);
+            }
+        }
+
+        var after = new HashSet<string> { stateName };
+        var queue = new Queue<string>(after);
+        while (queue.Count > 0) {
+            foreach (var transition in fsm.GetState(queue.Dequeue()).Transitions) {
+                if (fsm.GetState(transition.ToState) != null && !lying.Contains(transition.ToState) &&
+                    after.Add(transition.ToState)) {
+                    queue.Enqueue(transition.ToState);
+                }
+            }
+        }
+
+        // What it comes back to the state from, of what it goes to from it, is all of what leads back
+        var loop = new HashSet<string> { stateName };
+        queue.Enqueue(stateName);
+        while (queue.Count > 0) {
+            if (!sources.TryGetValue(queue.Dequeue(), out var list)) {
+                continue;
+            }
+
+            foreach (var source in list) {
+                if (after.Contains(source) && loop.Add(source)) {
+                    queue.Enqueue(source);
+                }
+            }
+        }
+
+        return loop;
+    }
+
+    /// <summary>
+    /// The event of the first step of the shortest way from the state that a state machine is in to the given state, by
+    /// the ways out of the states, or null if none leads there. An event that a global transition of the state machine
+    /// takes too leads no way: the game goes by the global transition first, wherever the state machine is.
+    /// </summary>
+    /// <param name="fsm">The state machine.</param>
+    /// <param name="target">The given state.</param>
+    /// <param name="firstStep">Which ways out of the state that it is in a way may start with, or null for any.</param>
+    private static FsmEvent? FirstStepOfWay(Fsm fsm, string target, Predicate<FsmTransition>? firstStep = null) {
+        var globalEvents = fsm.GlobalTransitions.Select(transition => transition.EventName).ToHashSet();
+        var start = fsm.ActiveStateName;
+        var firstSteps = new Dictionary<string, FsmEvent>();
+        var queue = new Queue<string>();
+        queue.Enqueue(start);
+        while (queue.Count > 0) {
+            var name = queue.Dequeue();
+            foreach (var transition in fsm.GetState(name).Transitions) {
+                if (globalEvents.Contains(transition.EventName) || fsm.GetState(transition.ToState) is not { } next ||
+                    next.Name == start || firstSteps.ContainsKey(next.Name) ||
+                    name == start && firstStep?.Invoke(transition) == false) {
+                    continue;
+                }
+
+                var first = name == start ? transition.FsmEvent : firstSteps[name];
+                if (next.Name == target) {
+                    return first;
+                }
+
+                firstSteps[next.Name] = first;
+                queue.Enqueue(next.Name);
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Whether a state goes by where the players are: it has a look at them (see <see cref="HasLookAtPlayers"/>), but
+    /// for one that only checks whether a blow that its creature repeats by itself goes on, which each game checks for
+    /// itself (see <see cref="ChecksRepeat"/>). A way out of such a state that the state takes by what its creature
+    /// does itself, like a turn at a point of its own patrol, is each game's own (see <see cref="GoesOnByItself"/>),
+    /// and so is the end of a run at the player it goes after (see <see cref="EndsRun"/>).
+    /// </summary>
+    private bool GoesByPlayers(FsmState state) {
+        return HasLookAtPlayers(state) && !ChecksRepeat(state);
+    }
+
+    /// <summary>
+    /// Whether one of the actions of a state looks at the players (see <see cref="LooksAtPlayers"/>), or goes on by
+    /// what an action of those kinds of its state machine stored, like the look of a boss before it charges at whether
+    /// the player it goes after hid, which it saw a state before. What any of them stored counts here, whatever it
+    /// looked at. An action that only runs its course by it, like a flight over a time by how far it goes, chooses
+    /// nothing (see Entity.Action.FsmReader.ChoosesWhereItGoes): the flight ends into the same state in every
+    /// game. So does the pick of the creature that a creature that fights the room's creatures goes for (see
+    /// CoopSave.OwnFighters).
+    /// </summary>
+    private bool HasLookAtPlayers(FsmState state) {
+        var fsm = state.Fsm;
+        var stored = PlayerWayValuesOf(fsm);
+        var fought = FoughtBy(fsm);
+        return Array.Exists(
+            state.Actions,
+            action => action.Enabled && (GoesByLook(action, stored) || PicksFought(action, fought))
+        );
+    }
+
+    /// <summary>
+    /// Whether an action looks at the players (see <see cref="LooksAtPlayers"/>), or sends its state on by what an
+    /// action that does stored.
+    /// </summary>
+    /// <param name="action">The action.</param>
+    /// <param name="stored">The variables that such actions of its state machine store (see PlayerWayValuesOf).</param>
+    private static bool GoesByLook(FsmStateAction action, HashSet<string> stored) {
+        return LooksAtPlayers(action) || Entity.Action.FsmReader.ChoosesWhereItGoes(action) &&
+            Entity.Action.FsmReader.ValueVariablesOf(action).Any(stored.Contains);
+    }
+
+    /// <summary>
+    /// The variables of a state machine of a creature that every game runs by itself that its actions which look at
+    /// where the players are store, found once for each (see <see cref="HasLookAtPlayers"/>).
+    /// </summary>
+    private HashSet<string> PlayerWayValuesOf(Fsm fsm) {
+        if (!_playerWayValues.TryGetValue(fsm, out var stored)) {
+            stored = [];
+            foreach (var state in fsm.States) {
+                foreach (var action in state.Actions) {
+                    if (PlayerWayActionTypes.Contains(action.GetType().Name) || LooksAtPlayersAtTimes(action)) {
+                        stored.UnionWith(Entity.Action.FsmReader.ValueVariablesOf(action));
+                    }
+                }
+            }
+
+            _playerWayValues[fsm] = stored;
+        }
+
+        return stored;
+    }
+
+    /// <summary>
+    /// Whether a state checks whether a blow that its creature repeats by itself goes on: it is on the way of that blow
+    /// back to itself (see <see cref="RepeatsOf"/>), and chooses where it goes by how often the creature did it, by
+    /// nothing else that each game has for itself (see <see cref="OwnValuesOf"/>), and by where the player it goes
+    /// after is only as it starts, by how far they are or on which side, if at all. Each game checks it for itself: the
+    /// check matters for the next blow alone, and the scene host's step sets right a creature that went the other way
+    /// here, or is taken rather than that way where it came before (USER 11-30 "虽然看人，但是只影响那一下，主机的“继续砸/
+    /// 收招”过来如果错位也可以矫正的就没有很大的问题，这种就不要等房主挑了"). The great bone flyer slams the ground up to
+    /// three times, and ends at the third or as the player is more than 10 from it: at the third landing it waited for
+    /// the scene host's step, 0.2 to 0.5 s behind, as that game had stood still for a moment at each hurt there, and
+    /// was put back 5.3 to 7.7 (the user's log of 11-29, 21:04:52.436, 21:05:02.2 and 21:05:14.1; USER "还有兽蝇boss闪现
+    /// 的问题很大"). Found once for each state.
+    /// </summary>
+    private bool ChecksRepeat(FsmState state) {
+        if (_checksRepeat.TryGetValue(state, out var checks)) {
+            if (CombatSurvey.Enabled) CombatSurvey.SawRepeat(state, checks);
+            return checks;
+        }
+
+        var counts = RepeatsOf(state.Fsm).Where(repeat => repeat.Value.Contains(state)).Select(repeat => repeat.Key)
+            .ToHashSet();
+        if (counts.Count > 0) {
+            var stored = PlayerWayValuesOf(state.Fsm);
+            var own = OwnValuesOf(state.Fsm);
+            var foundHere = new HashSet<string>();
+            var choosing = new List<FsmStateAction>();
+            foreach (var action in state.Actions) {
+                if (!action.Enabled) {
+                    continue;
+                }
+
+                if (IsPlaceLookOnce(action)) {
+                    foundHere.UnionWith(Entity.Action.FsmReader.ValueVariablesOf(action));
+                } else if (Entity.Action.FsmReader.ChoosesWhereItGoes(action)) {
+                    choosing.Add(action);
+                }
+            }
+
+            checks = choosing.Exists(action => Tests(action, counts.Contains)) && !choosing.Exists(
+                action => LooksAtPlayers(action) || LooksAtWhatPlayerHas(action) || Tests(
+                    action,
+                    name => stored.Contains(name) && !foundHere.Contains(name) ||
+                            own.Contains(name) && !counts.Contains(name)
+                )
+            );
+        }
+
+        if (CombatSurvey.Enabled) CombatSurvey.SawRepeat(state, checks);
+        _checksRepeat[state] = checks;
+        return checks;
+
+        static bool Tests(FsmStateAction action, Func<string, bool> each) {
+            return Entity.Action.FsmReader.ValueVariablesOf(action).Any(each);
+        }
+    }
+
+    /// <summary>
+    /// Whether a state machine at a check of a blow that its creature repeats by itself (see
+    /// <see cref="ChecksRepeat"/>) goes another way here than the scene host's did out of it, whose step came here
+    /// before the check (see <see cref="KeepOwnStep"/>).
+    /// </summary>
+    private bool GoesOtherwiseThere(Fsm fsm, string toState) {
+        if (fsm.ActiveState is not { } check || !_keptOwnSteps.TryGetValue(fsm, out var kept)) {
+            return false;
+        }
+
+        var firstState = kept.Peek().Step.StateName;
+        return firstState != toState && ChecksRepeat(check) &&
+               Array.Exists(check.Transitions, way => way.ToState == firstState);
+    }
+
+    /// <summary>
+    /// Whether an action looks, only as its state starts, how far the player is whom the creature goes after, on which
+    /// side of it they are, or whether it has passed them (see <see cref="PlaceLookActionTypes"/>).
+    /// </summary>
+    private static bool IsPlaceLookOnce(FsmStateAction action) {
+        return PlaceLookActionTypes.Contains(action.GetType().Name) && GamePatcher.LooksOnce(action);
+    }
+
+    /// <summary>
+    /// The blows that a state machine of a creature that every game runs by itself repeats by itself, like its slams,
+    /// spits or slashes, by the count that it keeps of each (see HitCounters.CountedBy), with the states on the way of
+    /// the blow back to itself (see <see cref="RepeatLoopOf"/>). Every game counts such a blow alike, as its creature
+    /// does the same: a state that adds to the count is come to by the creature alone, as one that counts the blows
+    /// that it took is not (see ChoosesByOwnValue), and each time that the creature comes to the blow from elsewhere,
+    /// the count is set anew (see <see cref="ComesInAsItWas"/>). Not the rounds that a pond skater swims until it goes
+    /// under, where it hears songs, nor the flaps of a crow, each of which goes after the player anew. Found once for
+    /// each state machine.
+    /// </summary>
+    private Dictionary<string, HashSet<FsmState>> RepeatsOf(Fsm fsm) {
+        if (_repeats.TryGetValue(fsm, out var repeats)) {
+            return repeats;
+        }
+
+        var adding = new Dictionary<string, List<FsmState>>();
+        foreach (var state in fsm.States) {
+            foreach (var action in state.Actions) {
+                if (HitCounters.CountedBy(action) is not { Length: > 0 } count) {
+                    continue;
+                }
+
+                if (!adding.TryGetValue(count, out var states)) {
+                    states = [];
+                    adding[count] = states;
+                }
+
+                states.Add(state);
+            }
+        }
+
+        repeats = new Dictionary<string, HashSet<FsmState>>();
+        foreach (var (count, states) in adding) {
+            if (!states.TrueForAll(ComesToAlone)) {
+                continue;
+            }
+
+            foreach (var state in states) {
+                if (RepeatLoopOf(state, count) is not { } loop || ComesInAsItWas(loop, count)) {
+                    continue;
+                }
+
+                if (!repeats.TryGetValue(count, out var on)) {
+                    on = [];
+                    repeats[count] = on;
+                }
+
+                on.UnionWith(loop);
+            }
+        }
+
+        _repeats[fsm] = repeats;
+        return repeats;
+    }
+
+    /// <summary>
+    /// The states by which a state machine comes back to a state that adds to a count by ways that its creature takes
+    /// alone (see <see cref="WaysAlone"/>), that state among them, or null if it comes back by none, or by none that
+    /// takes a while, as tries that run on within a moment do, like those of a place to come out at.
+    /// </summary>
+    private HashSet<FsmState>? RepeatLoopOf(FsmState state, string count) {
+        var ways = new Dictionary<FsmState, List<(FsmState To, bool AsItRuns)>>();
+        var next = new Queue<FsmState>();
+        next.Enqueue(state);
+        while (next.Count > 0) {
+            var at = next.Dequeue();
+            if (ways.ContainsKey(at)) {
+                continue;
+            }
+
+            ways[at] = WaysAlone(at, count);
+            foreach (var (to, _) in ways[at]) {
+                next.Enqueue(to);
+            }
+        }
+
+        var loop = new HashSet<FsmState>();
+        for (var more = true; more;) {
+            more = false;
+            foreach (var (at, on) in ways) {
+                more |= on.Exists(way => way.To == state || loop.Contains(way.To)) && loop.Add(at);
+            }
+        }
+
+        return loop.Contains(state) && loop.Any(at => ways[at].Exists(way => way.AsItRuns && loop.Contains(way.To)))
+            ? loop
+            : null;
+    }
+
+    /// <summary>
+    /// Whether a state machine that left the states on the way of a repeated blow comes into them again, by whatever
+    /// way, through no state that sets the count of it: such a count goes on over the moves of the creature, and one
+    /// that is another in one game stays so there, as that of a member who has just come in.
+    /// </summary>
+    private static bool ComesInAsItWas(HashSet<FsmState> loop, string count) {
+        var seen = new HashSet<FsmState>(loop);
+        var next = new Queue<FsmTransition>();
+        foreach (var state in loop) {
+            foreach (var way in state.Transitions.Concat(state.Fsm.GlobalTransitions)) {
+                next.Enqueue(way);
+            }
+        }
+
+        var fsm = loop.First().Fsm;
+        while (next.Count > 0) {
+            var way = next.Dequeue();
+            if ((way.ToFsmState ?? fsm.GetState(way.ToState)) is not { } to || !seen.Add(to) ||
+                to.Actions.Any(
+                    action => CountSetActionTypes.Contains(action.GetType().Name) &&
+                              Entity.Action.FsmReader.ValueVariablesOf(action).Contains(count)
+                )) {
+                continue;
+            }
+
+            foreach (var onward in to.Transitions) {
+                if ((onward.ToFsmState ?? fsm.GetState(onward.ToState)) is { } target && loop.Contains(target)) {
+                    return true;
+                }
+
+                next.Enqueue(onward);
+            }
+        }
+
+        return Array.Exists(
+            fsm.GlobalTransitions,
+            way => (way.ToFsmState ?? fsm.GetState(way.ToState)) is { } target && loop.Contains(target)
+        );
+    }
+
+    /// <summary>
+    /// The states that a state goes to by ways that its creature takes alone, and whether it takes each as the course
+    /// of the state runs, like the end of its animation: by itself (see <see cref="TakenByItself"/>), not by a blow or
+    /// what the player presses (see <see cref="IsSentByAPlayer"/>), and none of a state that looks at the players or
+    /// hears a song. A state that goes by the count of the blow may follow a player (see GamePatcher.IsFollowMover) and
+    /// look, as it starts, how far or on which side they are (see <see cref="ChecksRepeat"/>).
+    /// </summary>
+    private List<(FsmState To, bool AsItRuns)> WaysAlone(FsmState state, string count) {
+        var checks = state.Actions.Any(
+            action => action.Enabled && Entity.Action.FsmReader.ChoosesWhereItGoes(action) &&
+                      Entity.Action.FsmReader.ValueVariablesOf(action).Contains(count)
+        );
+        var ways = new List<(FsmState To, bool AsItRuns)>();
+        if (!checks && HasLookAtPlayers(state) || state.Actions.Any(
+                action => action.Enabled &&
+                          (LooksAtPlayers(action) || PlayerLookActionTypes.Contains(action.GetType().Name)) &&
+                          !(checks && (GamePatcher.IsFollowMover(action) || IsPlaceLookOnce(action)))
+            )) {
+            return ways;
+        }
+
+        foreach (var way in state.Transitions) {
+            if ((way.ToFsmState ?? state.Fsm.GetState(way.ToState)) is { } to && TakenByItself(state, way) &&
+                !IsSentByAPlayer(state, way)) {
+                ways.Add((to, Array.Exists(state.Actions, action => SendsIn(action, way.EventName) == true)));
+            }
+        }
+
+        return ways;
+    }
+
+    /// <summary>
+    /// Whether a state machine goes into a state only by ways that a state takes by what it does itself (see
+    /// <see cref="TakenByItself"/>), and none by a blow or what the player presses (see
+    /// <see cref="IsSentByAPlayer"/>).
+    /// </summary>
+    private static bool ComesToAlone(FsmState state) {
+        return !Array.Exists(state.Fsm.GlobalTransitions, way => way.ToState == state.Name) && state.Fsm.States.All(
+            from => from.Transitions.All(
+                way => way.ToState != state.Name || TakenByItself(from, way) && !IsSentByAPlayer(from, way)
+            )
+        );
+    }
+
+    /// <summary>
+    /// Whether an action of a state sends it on by a way as it feels a blow, or hears what the player of the game
+    /// presses.
+    /// </summary>
+    private static bool IsSentByAPlayer(FsmState state, FsmTransition way) {
+        return Array.Exists(
+            state.Actions,
+            action => (action is HutongGames.PlayMaker.Actions.ReceivedDamageBase ||
+                       action.GetType().Name.StartsWith("ListenFor", StringComparison.Ordinal)) &&
+                      SendsIn(action, way.EventName) != null
+        );
+    }
+
+    /// <summary>
+    /// Whether a state moves its creature after a player all along (see GamePatcher.MovesAfterAPlayer): where it is
+    /// there adds up over the state by where each game has the player, and so the state is wholly the scene host's,
+    /// which tells where its creature is (see CoopSave.OwnFollows) and takes every way out of it, the end of a while
+    /// or of an animation too (USER 11-30 "像飞行小怪那样整个过程持续根据玩家位置移动的，位移很容易累加的还是全听房主"), but
+    /// for the check of a blow that the creature repeats by itself (see <see cref="ChecksRepeat"/>).
+    /// </summary>
+    private static bool KeepsAfterAPlayer(FsmState state) {
+        var follows = HasPursuitMover(state.Fsm, state, 0);
+        if (CombatSurvey.Enabled) CombatSurvey.SawFollow(state, follows);
+        return follows;
+    }
+
+    /// <summary>
+    /// Whether an action looks at where the players are: one of the kinds that do (see
+    /// <see cref="PlayerWayActionTypes"/>) that decides where its state goes by what it reads, or looks at anything
+    /// else than its creature (see Entity.Action.FsmReader.LooksOnlyAtItsCreature). A needle of the boss at the
+    /// end of the second act, which reads where it is itself as it flies to where it strikes from, waited there for the
+    /// scene host's step and was put where the scene host's was, after it had stopped there or while it was still on
+    /// its way, up to 2.3 away, and so as it flew back to its hand, up to 11.7 away (the user's log of 11-22; USER
+    /// "我这边针都摆好了为什么还会动发射位置", "为啥针飞到位置停好之后房主还要挪"). Where it strikes from is where its
+    /// hand aimed, which the hand did as the scene host's. So does one of the kinds that look at a player only now and
+    /// then, where it does (see <see cref="LooksAtPlayersAtTimes"/>).
+    /// </summary>
+    private static bool LooksAtPlayers(FsmStateAction action) {
+        var looks = PlayerWayActionTypes.Contains(action.GetType().Name) &&
+               (Entity.Action.FsmReader.ChoosesWhereItGoes(action) ||
+                !Entity.Action.FsmReader.LooksOnlyAtItsCreature(action)) ||
+               LooksAtPlayersAtTimes(action);
+        if (CombatSurvey.Enabled) CombatSurvey.SawLook(action, looks, false);
+        return looks;
+    }
+
+    /// <summary>
+    /// Whether an action of the kinds that look at a player only now and then, like where an object is, how high it
+    /// stands or what a ray cast from it hits (see Entity.Action.ActionRegistry.TargetedWherePlayerActionTypes), looks
+    /// at the player whom the creature goes after to choose where its state goes or to work out a number of its state
+    /// machine (see Entity.Action.FsmReader.ValueVariablesOf): one made to look at that player (see
+    /// GamePatcher.LooksAtAPlayerByMake), in a state that does nothing to a player. One in a state that does is about
+    /// the player that the state acts on, like the hold of a knight that keeps a caught player within its room as it
+    /// lets them go, which reads where they are and puts them back within it. A creature that digs under the ground
+    /// bursts out where the player is along it, which each game has a little elsewhere: it would come out in another
+    /// place in each game until the scene host's next step put it where the scene host's came out (11-16 survey; USER
+    /// 11-24 "可以把更多的怪本地化吗"). So does one that finds an object by where that player is, like the platform
+    /// nearest them that the small bone hunter comes up out of, which the step tells (see Entity.ToldValues): each
+    /// game would find its own, by where it has the player, and the hunter would come up out of another platform where
+    /// the player stands between two, until the scene host's next step put it where the scene host's was. One that
+    /// only keeps an object, like a player in a variable, works out nothing to tell.
+    /// </summary>
+    private static bool LooksAtPlayersAtTimes(FsmStateAction action) {
+        var looks = Entity.Action.ActionRegistry.TargetedWherePlayerActionTypes.Contains(action.GetType().Name) &&
+               (Entity.Action.FsmReader.ChoosesWhereItGoes(action) ||
+                Entity.Action.FsmReader.ValueVariablesOf(action).Any() ||
+                ToldValues.ObjectsStoredBy(action).Any()) &&
+               GamePatcher.LooksAtAPlayerByMake(action) &&
+               !Entity.Action.FsmReader.DealsWithThePlayerIn(action.State);
+        if (CombatSurvey.Enabled) CombatSurvey.SawLook(action, looks, true);
+        return looks;
+    }
+
+    /// <summary>
+    /// Whether a state puts something where the player that its creature goes after is, like the mark that a boss aims
+    /// its dash or throw at, the point by which a grasshopper of the clover woods comes out of its jump or the creature
+    /// itself: each game would put it where it has that player, a little elsewhere in each, and the creature would come
+    /// at another place in each game until the scene host's next step put it where the scene host's was. Its step in is
+    /// the scene host's, whose first look at the player looks where the scene host's game had them (see
+    /// OwnCreatures.TargetThere): what looks at the players goes by the scene host's game (USER 11-25 "看人的部分听房主";
+    /// "客机就不应该挑招"). So does one that reads once, as it starts, where that player is, and puts something by that,
+    /// at once or over a while, like the strings that fall on them, the cross of slashes, the place that a digger comes
+    /// up at: where this game got to the state before the word of it came, a string fell 5.0 from where it fell there
+    /// (both logs of 11-29, 20:53:50.567). Not in a state that does something to the player, like a catch that puts a
+    /// stand-in of the caught player where they are, which is about the player caught (see
+    /// GamePatcher.LooksAtAPlayerByMake), found once for each state.
+    /// </summary>
+    private bool PlacesByPlayer(FsmState state) {
+        if (!_placesByPlayer.TryGetValue(state, out var places)) {
+            places = PutsSomethingByAPlayer(state);
+            _placesByPlayer[state] = places;
+        }
+
+        if (CombatSurvey.Enabled) CombatSurvey.SawPlace(state, places);
+        return places;
+    }
+
+    /// <inheritdoc cref="PlacesByPlayer"/>
+    private static bool PutsSomethingByAPlayer(FsmState state) {
+        // What the state keeps of where the player is, and works out from that
+        var found = new HashSet<string>();
+        foreach (var action in state.Actions) {
+            switch (action) {
+                case { Enabled: false }:
+                    break;
+                case HutongGames.PlayMaker.Actions.SetPositionToObject
+                    or HutongGames.PlayMaker.Actions.SetPositionToObject2D
+                    or HutongGames.PlayMaker.Actions.SetPositionToObject2DV2
+                    when GamePatcher.LooksAtAPlayerByMake(action):
+                    return true;
+                case HutongGames.PlayMaker.Actions.GetPosition or HutongGames.PlayMaker.Actions.GetPosition2d
+                    or HutongGames.PlayMaker.Actions.GetPosition2D
+                    when GamePatcher.LooksOnce(action) && GamePatcher.LooksAtAPlayerByMake(action):
+                    found.UnionWith(VariablesOf(action, true));
+                    break;
+                case not null when VariablesOf(action, false).Any(found.Contains):
+                    if (PutActionTypes.Contains(action.GetType().Name)) {
+                        return !Entity.Action.FsmReader.DealsWithThePlayerIn(state);
+                    }
+
+                    found.UnionWith(VariablesOf(action, true));
+                    break;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// The kinds of actions that put something at a place that they are given, at once or over a while (see
+    /// PlacesByPlayer).
+    /// </summary>
+    private static readonly HashSet<string> PutActionTypes = [
+        "SetPosition", "SetPosition2d", "SetPosition2D", "AnimatePositionTo", "AnimatePositionToV2"
+    ];
+
+    /// <summary>
+    /// Whether the others wait for a step that a state machine of a creature that every game runs by itself takes now,
+    /// in the games that follow the scene host's: one out of a state that goes by where the players are or by a value
+    /// that each game has for itself (see <see cref="ChoosesByOwnValue"/>), or one that another state machine told it.
+    /// </summary>
+    private bool IsWaitedFor(Fsm fsm, out bool goesByPlayers) {
+        var from = fsm.ActiveState;
+        goesByPlayers = from != null && GoesByPlayers(from);
+        return goesByPlayers || from != null && ChoosesByOwnValue(from) ||
+               Fsm.EventData?.SentByFsm is { } sender && sender != fsm;
+    }
+
+    /// <summary>
+    /// Whether a state machine of a creature that every game runs by itself ends a run at the player it goes after
+    /// by a way out of its state, as the creature runs past them or comes near enough to them (see
+    /// <see cref="RunEndOf"/>, <see cref="RunsPastSpeed"/>). Each game takes it by itself, against the same player,
+    /// whom the scene host's game chose: where the creature stops is where it gets past them, which comes out a little
+    /// elsewhere only where that player moves within a moment, and what it does next goes by the scene host's again,
+    /// like whether it turns round to them. Waiting for the scene host's step, it ran on past them until the step came,
+    /// and was put back where the scene host's had stopped: the big pilgrim that charges ran on 0.26 s in the user's
+    /// game after it had passed Luminary's figure by two, as her game stood still for a moment at the hurt that it gave
+    /// her there, and was put back 2.9 (the user's log of 11-29, 14:48:54.689 and 14:48:54.947; USER "有个比较大只的，会冲
+    /// 的朝圣者怪好像有点问题？我这里它会瞬移", "就这么看吧"; USER 11-30 "这和沙克拉的冲人一致，其他冲人的怪也可以沿用"). Not
+    /// in a state that moves it after a player all along (see <see cref="KeepsAfterAPlayer"/>).
+    /// </summary>
+    /// <param name="fsm">The state machine, in the state that the way goes out of.</param>
+    /// <param name="eventName">The event of the way.</param>
+    private bool EndsRun(Fsm fsm, string eventName) {
+        if (fsm.ActiveState is not { } state) {
+            return false;
+        }
+
+        var ends = RunEndOf(state, eventName);
+        if (ends == RunEnd.None || KeepsAfterAPlayer(state) ||
+            !(OwnCreatures.Owning(fsm.GameObject) ?? fsm.GameObject).TryGetComponent<Rigidbody2D>(out var body)) {
+            return false;
+        }
+
+        var speed = body.linearVelocity;
+        return (ends & RunEnd.EitherWay) != 0 && speed.magnitude >= RunsPastSpeed ||
+               (ends & RunEnd.Across) != 0 && Mathf.Abs(speed.x) >= RunsPastSpeed ||
+               (ends & RunEnd.Upright) != 0 && Mathf.Abs(speed.y) >= RunsPastSpeed;
+    }
+
+    /// <summary>
+    /// How a state ends a run of its creature at the player it goes after by an event: the event is sent by a look made
+    /// every frame at whether the creature has passed them (CheckPassedTarget, MovedPastTargetEvent), or by a test made
+    /// every frame of what such a look stored, or of the side of the player looked at every frame
+    /// (CheckTargetDirection) against the side that a look as the state starts stored, as the bone flyers of the arena
+    /// do.
+    ///
+    /// So is one sent by a test made every frame of the side of the player alone, as the creature goes the way along
+    /// which that side changes, of how far the player is, like the dash of the coral warrior that ends 6 from them, or
+    /// of a switch that the state works out from how far or where the player is every frame, like the swoop of the
+    /// great moss flyer that ends 2 past them, where the test goes by nothing else of the players, and the state that
+    /// the event goes to leads on to one state alone, as the stop after a run does: a state with several ways on picks
+    /// the next move, which stays the scene host's, and so does one whose looks at the player lead elsewhere, for such
+    /// a switch (see <see cref="PicksByPlayers"/>). Waiting for the scene host's step, the swoop went on until it came,
+    /// and was put back by up to 9.9, 12 times in Luminary's log of 11-29 (20:05:14.069 and after).
+    ///
+    /// A look made once, by which the state picks its way on, is a pick like any other, which stays the scene host's
+    /// too: whether a creature has passed the player as it turns to charge again or stops. Found once for each state
+    /// and event.
+    /// </summary>
+    private RunEnd RunEndOf(FsmState state, string eventName) {
+        if (_runEnds.TryGetValue((state, eventName), out var ends)) {
+            return ends;
+        }
+
+        var passed = new HashSet<string>();
+        var across = new HashSet<string>();
+        var upright = new HashSet<string>();
+        var sideAtStart = new HashSet<string>();
+        var distances = new HashSet<string>();
+        var places = new HashSet<string>();
+        var workedOut = new HashSet<string>();
+        foreach (var action in state.Actions) {
+            switch (action) {
+                case HutongGames.PlayMaker.Actions.CheckPassedTarget { EveryFrame: true } look:
+                    if (look.PassedEvent?.Name == eventName) {
+                        ends |= RunEnd.EitherWay;
+                    }
+
+                    AddVariable(passed, look.StoreResult);
+                    break;
+                case HutongGames.PlayMaker.Actions.MovedPastTargetEvent when SendsIn(action, eventName) != null:
+                    ends |= RunEnd.EitherWay;
+                    break;
+                case HutongGames.PlayMaker.Actions.CheckTargetDirection side when GivenAPlayer(side):
+                    AddVariable(side.everyFrame ? across : sideAtStart, side.rightBool);
+                    AddVariable(side.everyFrame ? across : sideAtStart, side.leftBool);
+                    AddVariable(side.everyFrame ? upright : sideAtStart, side.aboveBool);
+                    AddVariable(side.everyFrame ? upright : sideAtStart, side.belowBool);
+                    break;
+                case HutongGames.PlayMaker.Actions.FloatTestToBool { everyFrame: true } test
+                    when distances.Contains(test.float1.Name) || places.Contains(test.float1.Name) ||
+                         places.Contains(test.float2.Name):
+                    AddVariable(workedOut, test.equalBool);
+                    AddVariable(workedOut, test.lessThanBool);
+                    AddVariable(workedOut, test.greaterThanBool);
+                    break;
+                case HutongGames.PlayMaker.Actions.GetPosition { everyFrame: true } when GivenAPlayer(action):
+                    places.UnionWith(VariablesOf(action, true));
+                    break;
+                default:
+                    if (DistanceLookActionTypes.Contains(action.GetType().Name) && !GamePatcher.LooksOnce(action) &&
+                        GivenAPlayer(action)) {
+                        distances.UnionWith(VariablesOf(action, true));
+                    }
+
+                    break;
+            }
+        }
+
+        var stops = LeadsOnToOneState(state, eventName);
+        var stored = PlayerWayValuesOf(state.Fsm);
+        var looked = new HashSet<string>([..across, ..upright, ..distances, ..places, ..workedOut]);
+        foreach (var action in state.Actions) {
+            if (!TestActionTypes.Contains(action.GetType().Name) || GamePatcher.LooksOnce(action) ||
+                SendsIn(action, eventName) == null) {
+                continue;
+            }
+
+            var tested = Entity.Action.FsmReader.ValueVariablesOf(action).ToList();
+            var testsAcross = tested.Exists(across.Contains);
+            var testsUpright = tested.Exists(upright.Contains);
+            if (tested.Exists(passed.Contains) ||
+                (testsAcross || testsUpright) && tested.Exists(sideAtStart.Contains)) {
+                ends |= RunEnd.EitherWay;
+            } else if (stops && !tested.Exists(name => stored.Contains(name) && !looked.Contains(name))) {
+                ends |= testsAcross ? RunEnd.Across : RunEnd.None;
+                ends |= testsUpright ? RunEnd.Upright : RunEnd.None;
+                if (action is HutongGames.PlayMaker.Actions.FloatCompare && tested.Exists(distances.Contains) ||
+                    tested.Exists(workedOut.Contains) && !PicksByPlayers(state, eventName, workedOut)) {
+                    ends |= RunEnd.EitherWay;
+                }
+            }
+        }
+
+        _runEnds[(state, eventName)] = ends;
+        return ends;
+
+        static void AddVariable(HashSet<string> names, FsmBool? variable) {
+            if (variable is { UseVariable: true, Name.Length: > 0 }) {
+                names.Add(variable.Name);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Whether a state takes another way than that of an event, to another state, by a look at the players or by what
+    /// one found, so that it picks among them by where the players are.
+    /// </summary>
+    /// <param name="state">The state.</param>
+    /// <param name="eventName">The event.</param>
+    /// <param name="workedOut">The switches that the state works out from how far or where the player is.</param>
+    private bool PicksByPlayers(FsmState state, string eventName, HashSet<string> workedOut) {
+        var stored = PlayerWayValuesOf(state.Fsm);
+        var target = Array.Find(state.Transitions, way => way.EventName == eventName)?.ToState;
+        return Array.Exists(
+            state.Transitions,
+            way => way.ToState != target && Array.Exists(
+                state.Actions,
+                action => SendsIn(action, way.EventName) == false &&
+                          (LooksAtPlayers(action) || Entity.Action.FsmReader.ValueVariablesOf(action).Any(
+                              name => stored.Contains(name) || workedOut.Contains(name)
+                          ))
+            )
+        );
+    }
+
+    /// <summary>
+    /// Whether the state that an event takes a state to leads on to one state alone, whichever of its ways it takes.
+    /// </summary>
+    private static bool LeadsOnToOneState(FsmState state, string eventName) {
+        var way = Array.Find(state.Transitions, each => each.EventName == eventName) ??
+                  Array.Find(state.Fsm.GlobalTransitions, each => each.EventName == eventName);
+        return way != null && (way.ToFsmState ?? state.Fsm.GetState(way.ToState)) is { Transitions.Length: > 0 } to &&
+               Array.TrueForAll(to.Transitions, each => each.ToState == to.Transitions[0].ToState);
+    }
+
+    /// <summary>
+    /// Whether a state that goes by where the players are (see GoesByPlayers) goes on by an event by what its creature
+    /// does itself, which each game takes by itself, as its own creature does it (USER 11-29 "分开吧，说实话如果再做两件
+    /// 事，本就应该解耦"): every action of the state that sends the event is one of the kinds that test a number or a
+    /// switch, where the creature is against a mark, what a wall or the ground does to it, or the end of a while (see
+    /// <see cref="OwnWayActionTypes"/>), or sends it as it runs its course, given no player (see IsPlayerLook) and
+    /// testing no value that may hold what a look at a player found, a roll or a value that each game has for itself
+    /// (see ValuesNotOfItsOwn). The conch flyers of the coral patrol between two points of their own, turning as they
+    /// come within a unit of one, as they look out for a player to strike at: waiting for the scene host's step to
+    /// turn, they flew on past their point and were put back where the scene host's turned, 2 to 7 away, 50 times in
+    /// the user's log of 11-29, and the skater of the ponds where it bumps into a wall, 3.9. A blow that takes the same
+    /// way is told apart as it is made (see CoopHits), like that which breaks a stalactite as it falls. What the state
+    /// picks by where the players are, at random or by such a value, stays the scene host's, and so does a way that
+    /// something else tells it, or that it takes as all its actions are through (see IsWaitedFor), and every way out of
+    /// a state that moves the creature after a player all along (see KeepsAfterAPlayer). So does what such a pick left:
+    /// a way by a test made once, after a look at the players, a test of what one found, of its health or of a value
+    /// that something else gives each game (see LookedOrGivenValuesOf) that may have sent the state on elsewhere, or as
+    /// the state finishes, where such a one was made once. A creature that did not evade the player near it recovers
+    /// so, and the foreman of the docks, in a game that still had the lava coming where the scene host's had it gone,
+    /// would go into its combo by where it stood. Found once for each state and event, but anew each time that the
+    /// state machine is in the state, as it may be given something only as it goes there.
+    /// </summary>
+    private bool GoesOnByItself(FsmState state, string eventName) {
+        if (KeepsAfterAPlayer(state)) {
+            return false;
+        }
+
+        var inSince = state == state.Fsm.ActiveState ? state.RealStartTime : -1f;
+        if (_goesOnByItself.TryGetValue((state, eventName), out var kept) &&
+            (inSince < 0f || kept.InSince == inSince)) {
+            return kept.Goes;
+        }
+
+        var values = ValuesNotOfItsOwn(state.Fsm);
+        var others = LookedOrGivenValuesOf(state.Fsm);
+        var facing = FacingValuesOf(state);
+        var sent = false;
+        var lasts = false;
+        var looked = false;
+        var lookedOnce = false;
+        var goes = true;
+        for (var at = 0; goes && at < state.Actions.Length; at++) {
+            var action = state.Actions[at];
+            if (action is HutongGames.PlayMaker.Actions.ReceivedDamageBase) {
+                continue;
+            }
+
+            if (SendsIn(action, eventName) is not { } asItRuns) {
+                if (action.Enabled &&
+                    (GoesByLook(action, others) || action is HutongGames.PlayMaker.Actions.CompareHP) &&
+                    SendsElsewhere(state, action, eventName) && !IsOwnWay(action, at, false)) {
+                    looked = true;
+                    lookedOnce |= GamePatcher.LooksOnce(action);
+                }
+
+                continue;
+            }
+
+            var once = !asItRuns && GamePatcher.LooksOnce(action);
+            sent = true;
+            lasts |= !once;
+            goes = IsOwnWay(action, at, asItRuns) && !(once && looked);
+        }
+
+        goes &= sent && (lasts || !lookedOnce || eventName != FsmEvent.Finished.Name);
+        _goesOnByItself[(state, eventName)] = (goes, inSince);
+        return goes;
+
+        // Whether an action sends the state on by what the creature does itself
+        bool IsOwnWay(FsmStateAction action, int at, bool asItRuns) {
+            return (asItRuns || OwnWayActionTypes.Contains(action.GetType().Name)) && !IsPlayerLook(action) &&
+                   Entity.Action.FsmReader.ValueVariablesOf(action).All(
+                       name => !facing.Contains(name) &&
+                               (!values.Contains(name) || WorksOutAnew(state, at, name, values))
+                   );
+        }
+    }
+
+    /// <summary>
+    /// Whether an action sends a state on by what it finds, to another state than an event takes it to, by a way out of
+    /// the state or by one that its state machine takes from anywhere.
+    /// </summary>
+    private static bool SendsElsewhere(FsmState state, FsmStateAction action, string eventName) {
+        FsmTransition[] ways = [..state.Fsm.GlobalTransitions, ..state.Transitions];
+        var target = Array.Find(ways, way => way.EventName == eventName)?.ToState;
+        return Array.Exists(ways, way => way.ToState != target && SendsIn(action, way.EventName) == false);
+    }
+
+    /// <summary>
+    /// The variables in which a state works out the way that its creature faces after it turned the creature to a
+    /// player, which is the side that they are on, like where a boss that steps back from the player looks whether the
+    /// wall is behind it (see GoesOnByItself).
+    /// </summary>
+    private static HashSet<string> FacingValuesOf(FsmState state) {
+        var facing = new HashSet<string>();
+        var faces = false;
+        foreach (var action in state.Actions) {
+            faces |= action.Enabled && action.GetType().Name.StartsWith("Face", StringComparison.Ordinal) &&
+                     GivenAPlayer(action);
+            if (faces && (action is HutongGames.PlayMaker.Actions.GetScale || WorksOutItself(action) &&
+                    Entity.Action.FsmReader.ValueVariablesOf(action).Any(facing.Contains))) {
+                facing.UnionWith(Entity.Action.FsmReader.ValueVariablesStoredBy(action));
+            }
+        }
+
+        return facing;
+    }
+
+    /// <summary>
+    /// Whether a state works out a variable anew before one of its actions goes by it, from what its creature does
+    /// itself alone, whatever an action of another state stored in it, like a flyer how far it is from the point of its
+    /// own patrol that it flies to, where it keeps how far the player is as it fights.
+    /// </summary>
+    /// <param name="state">The state.</param>
+    /// <param name="at">Which of its actions goes by the variable.</param>
+    /// <param name="name">The variable.</param>
+    /// <param name="values">The variables of the state machine that may hold something else (see ValuesNotOfItsOwn).
+    /// </param>
+    private static bool WorksOutAnew(FsmState state, int at, string name, HashSet<string> values) {
+        var anew = false;
+        for (var i = 0; i < state.Actions.Length; i++) {
+            var action = state.Actions[i];
+            if (!Entity.Action.FsmReader.ValueVariablesStoredBy(action).Contains(name)) {
+                continue;
+            }
+
+            if (!WorksOutItself(action) || Entity.Action.FsmReader.ValueVariablesOf(action).Any(
+                    each => each != name && values.Contains(each)
+                )) {
+                return false;
+            }
+
+            anew |= i < at && (action.GetType().Name.StartsWith("Get", StringComparison.Ordinal) ||
+                               action is HutongGames.PlayMaker.Actions.CheckTargetDirection);
+        }
+
+        return anew;
+    }
+
+    /// <summary>
+    /// Whether an action works out what it stores from what it is given alone, and is given no player (see
+    /// <see cref="OwnValueActionTypes"/>, <see cref="OwnWayActionTypes"/>, IsPlayerLook).
+    /// </summary>
+    private static bool WorksOutItself(FsmStateAction action) {
+        var kind = action.GetType().Name;
+        return (OwnValueActionTypes.Contains(kind) || OwnWayActionTypes.Contains(kind)) && !IsPlayerLook(action);
+    }
+
+    /// <summary>
+    /// Whether an action is given an event to send its state on with: null for one that is not, true for one that
+    /// sends it only as it runs its course, as it finishes or as its animation ends or comes to a frame, and false for
+    /// one that sends it as it finds something.
+    /// </summary>
+    private static bool? SendsIn(FsmStateAction action, string eventName) {
+        bool? sends = null;
+        foreach (var field in EventFieldsOf(action.GetType())) {
+            var given = field.GetValue(action) switch {
+                FsmEvent each => each.Name == eventName,
+                FsmEvent[] events => Array.Exists(events, each => each?.Name == eventName),
+                _ => false
+            };
+            if (given) {
+                sends = (sends ?? true) && IsCourseField(field.Name);
+            }
+        }
+
+        if (Array.Exists(
+                NamedEventFieldsOf(action.GetType()),
+                field => field.GetValue(action) is FsmString { IsNone: false } named && named.Value == eventName
+            )) {
+            sends = false;
+        }
+
+        return sends;
+
+        static bool IsCourseField(string name) {
+            return name.Equals("finishEvent", StringComparison.OrdinalIgnoreCase) ||
+                   name.Equals("animationCompleteEvent", StringComparison.OrdinalIgnoreCase) ||
+                   name.Equals("animationTriggerEvent", StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    /// <summary>
+    /// The fields of a kind of look that hold the name of an event that it sends its state on with (see
+    /// <see cref="NamedEventLookTypes"/>), and none of any other kind.
+    /// </summary>
+    private static FieldInfo[] NamedEventFieldsOf(Type type) {
+        if (!NamedEventFields.TryGetValue(type, out var fields)) {
+            fields = NamedEventLookTypes.Contains(type.Name)
+                ? Array.FindAll(
+                    type.GetFields(BindingFlags.Instance | BindingFlags.Public),
+                    field => field.FieldType == typeof(FsmString) &&
+                             field.Name.EndsWith("Event", StringComparison.OrdinalIgnoreCase)
+                )
+                : [];
+            NamedEventFields[type] = fields;
+        }
+
+        return fields;
+    }
+
+    /// <summary>
+    /// The variables of a state machine of a creature that every game runs by itself that may hold what a look at a
+    /// player found, a roll, or a value that each game has for itself (see <see cref="OwnValuesOf"/>): every one that
+    /// an action may store in that does not work out what it stores from what it is given alone (see
+    /// <see cref="WorksOutItself"/>), and every one in which an action that does stores what it works out from one of
+    /// them. Not one that an action only reads: the bells that the beast of the bellways throws up waited at the ground
+    /// for the scene host's step, as something is put at the height of it too, and so did the stalactites of the great
+    /// moss flyer, the cages that come down in the arena of the great bone flyer and the giant driller at the wall that
+    /// it flies to, and were put back by up to 7.5, 14.5, 16.6 and 32.9 (the logs of 11-29). Found once for each state
+    /// machine.
+    /// </summary>
+    private HashSet<string> ValuesNotOfItsOwn(Fsm fsm) {
+        if (_valuesNotOfItsOwn.TryGetValue(fsm, out var values)) {
+            return values;
+        }
+
+        values = [..OwnValuesOf(fsm)];
+        var roomValues = RoomSetValues(fsm.GameObject.scene);
+        if (fsm.Name is { Length: > 0 } name && roomValues.TryGetValue(name, out var roomVariables)) {
+            values.UnionWith(roomVariables);
+        }
+
+        foreach (var state in fsm.States) {
+            foreach (var action in state.Actions) {
+                if (!WorksOutItself(action)) {
+                    values.UnionWith(Entity.Action.FsmReader.ValueVariablesStoredBy(action));
+                }
+            }
+        }
+
+        AddWorkedOut(fsm, values);
+        _valuesNotOfItsOwn[fsm] = values;
+        return values;
+    }
+
+    /// <summary>
+    /// The variables of a state machine of a creature that every game runs by itself that may hold what a look at the
+    /// players found (see PlayerWayValuesOf) or a value that something else gives each game (see GivenValuesOf), and
+    /// what it works out from one of them, like whether the player is far off. Found once for each state machine.
+    /// </summary>
+    private HashSet<string> LookedOrGivenValuesOf(Fsm fsm) {
+        if (!_lookedOrGivenValues.TryGetValue(fsm, out var values)) {
+            values = [..PlayerWayValuesOf(fsm), ..GivenValuesOf(fsm)];
+            AddWorkedOut(fsm, values);
+            _lookedOrGivenValues[fsm] = values;
+        }
+
+        return values;
+    }
+
+    /// <summary>
+    /// Adds to some variables of a state machine every one in which an action that works out what it stores from what
+    /// it is given alone (see <see cref="WorksOutItself"/>) stores what it works out from one of them.
+    /// </summary>
+    private static void AddWorkedOut(Fsm fsm, HashSet<string> values) {
+        var worked = new List<(string[] Given, string[] Stored)>();
+        foreach (var state in fsm.States) {
+            foreach (var action in state.Actions) {
+                var stored = Entity.Action.FsmReader.ValueVariablesStoredBy(action).ToArray();
+                if (stored.Length > 0 && WorksOutItself(action)) {
+                    worked.Add((Entity.Action.FsmReader.ValueVariablesOf(action).ToArray(), stored));
+                }
+            }
+        }
+
+        for (var more = true; more;) {
+            more = false;
+            foreach (var (given, stored) in worked) {
+                if (given.Any(values.Contains) && !stored.All(values.Contains)) {
+                    values.UnionWith(stored);
+                    more = true;
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Whether an action looks at a player: one of the kinds that do whatever they are given (see
+    /// <see cref="PlayerLookActionTypes"/>), one that feels what touches it, one that looks at what the player of the
+    /// game has (see LooksAtWhatPlayerHas), or one that is given a player (see GivenAPlayer).
+    /// </summary>
+    private static bool IsPlayerLook(FsmStateAction action) {
+        var kind = action.GetType().Name;
+        return PlayerLookActionTypes.Contains(kind) || kind.StartsWith("Trigger", StringComparison.Ordinal) ||
+               kind.StartsWith("Collision", StringComparison.Ordinal) || LooksAtWhatPlayerHas(action) ||
+               GivenAPlayer(action);
+    }
+
+    /// <summary>
+    /// Whether an action is given a player in an object of it: by how the state is made, a variable named for a player
+    /// (see GamePatcher.IsTargetVariableName), or no object where the game points it at the player its creature goes
+    /// after (see Entity.Action.ActionRegistry.IsRetargeted); or as it holds now a player, something one carries, or
+    /// the camera that follows this game's player.
+    /// </summary>
+    private static bool GivenAPlayer(FsmStateAction action) {
+        var type = action.GetType();
+        if (!GivenObjectFields.TryGetValue(type, out var fields)) {
+            fields = Array.FindAll(
+                type.GetFields(BindingFlags.Instance | BindingFlags.Public),
+                field => (field.FieldType == typeof(FsmOwnerDefault) || field.FieldType == typeof(FsmGameObject)) &&
+                         !field.Name.StartsWith("store", StringComparison.OrdinalIgnoreCase)
+            );
+            GivenObjectFields[type] = fields;
+        }
+
+        var retargeted = Entity.Action.ActionRegistry.IsRetargeted(type.Name);
+        foreach (var field in fields) {
+            var held = field.GetValue(action) switch {
+                FsmOwnerDefault { OwnerOption: OwnerDefaultOption.SpecifyGameObject } owner => owner.GameObject,
+                FsmGameObject { IsNone: false } each => each,
+                _ => null
+            };
+            if (held == null) {
+                continue;
+            }
+
+            // Nothing yet, in a variable or not, is where the game points it at the player as the action starts (see
+            // GamePatcher.ShouldWriteDirectTarget; review of 26d9231)
+            if (held.UseVariable && GamePatcher.IsTargetVariableName(held.Name) || held.Value == null && retargeted) {
+                return true;
+            }
+
+            if (held.Value is { } thing && thing != null && IsPlayersThing(thing)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Whether an object is a player, a figure of one, something one carries, or the camera that follows this game's
+    /// player, which each game has for its own player.
+    /// </summary>
+    private static bool IsPlayersThing(GameObject thing) {
+        var hero = HeroController.SilentInstance;
+        var cameras = GameCameras.instance;
+        return PlayerTargetRegistry.IsHeroLikeObject(thing) ||
+               hero != null && thing.transform.IsChildOf(hero.transform) ||
+               cameras != null && thing.transform.IsChildOf(cameras.transform);
+    }
+
+    /// <summary>
+    /// The variables that the machines of a room that run by the scene host's word set on other state machines, by the
+    /// name of the state machine and of the variable (see CoopSave.PacedMachines, CoopSave.DirectedFights), and those
+    /// that the creatures of the room that every game runs by itself, and their parts, set so, found once for the room
+    /// (the room's creatures are taken as it loads, see OwnCreatures.Take).
+    /// </summary>
+    private Dictionary<string, HashSet<string>> MachineSetValues(UnityEngine.SceneManagement.Scene room) {
+        if (_machineSetValues.TryGetValue(room.name, out var set)) {
+            return set;
+        }
+
+        set = Entity.Action.FsmReader.ExternalVariableWrites(room, static machine =>
+            FindMachineKind(machine.gameObject, machine.FsmName) != null ||
+            OwnCreatures.Owning(machine.gameObject) != null
+        );
+        _machineSetValues[room.name] = set;
+        return set;
+    }
+
+    /// <summary>
+    /// The variables that any state machine of a loaded room sets on other state machines, by the name of the state
+    /// machine and of the variable: a zone of the room that each game runs for its own player may set what a creature
+    /// tests, as a player comes into it (see ValuesNotOfItsOwn). Found once for the room.
+    /// </summary>
+    private Dictionary<string, HashSet<string>> RoomSetValues(UnityEngine.SceneManagement.Scene room) {
+        if (_roomSetValues.TryGetValue(room.name, out var set)) {
+            return set;
+        }
+
+        set = Entity.Action.FsmReader.ExternalVariableWrites(room);
+        _roomSetValues[room.name] = set;
+        return set;
+    }
+
+    /// <summary>
+    /// Whether a state machine of a creature that every game runs by itself makes moves of it: one with a state that
+    /// goes by where the players are, whose steps tell where the creature is as it makes a move, the only ones that may
+    /// put it where the scene host's is (USER 11-18 "不如位置校准只在出招时做", "因为出招的时候必定携带位置信息"). One that makes
+    /// none, like the count of the knight's stun, took a step of the scene host's at each blow, which put the creature
+    /// where the scene host's was as it counted the blow there, a moment on in its move and before the knockback of a
+    /// blow of this game's player there (USER 11-18 "检查位置越频繁，就越是会因为正好客机在做反击或者正好客机攻击到怪而重置部
+    /// 分位移"; the user's log: 33 of the 67 puts of a unit or more were the count's). Nor does one that only watches
+    /// the players for the moves of another, like how long a player stands above a roach, whose own state machine reads
+    /// it as it makes its moves (see <see cref="OnlyWatches"/>): it went in and out as a player came over and left, and
+    /// put the roach where the scene host's was each time, in the middle of its moves, once 29.1 away (Luminary's log
+    /// of 11-28, 16:39:43.675).
+    /// </summary>
+    private bool MakesMoves(Fsm fsm) {
+        if (!_makesMoves.TryGetValue(fsm, out var makes)) {
+            makes = fsm.States.Any(HasLookAtPlayers) && !OnlyWatches(fsm);
+            _makesMoves[fsm] = makes;
+        }
+
+        return makes;
+    }
+
+    /// <summary>
+    /// Whether a state machine of a creature that every game runs by itself is of the kinds of actions alone that look
+    /// where the players are and do nothing to the body of their creature (see <see cref="WatchingActionTypes"/>), or
+    /// that do what they do to another object (see <see cref="ActsOnAnotherObject"/>), which moves nothing of it: the
+    /// shield of the guard with the spear and shield, which its own state machine holds up while the guard faces the
+    /// player it goes after, put the guard where the scene host's was each time it turned to or from them, in the
+    /// middle of its moves, up to 3.7 away (the user's log of 11-29, 14:39:15.766; USER "还有这个士兵。。。感觉有点问题").
+    /// The silk sucker's suck, which puts its threads and their glow on the player it sucks, put it 0.7 to 3.1 away
+    /// every quarter of a second while it sucked (the user's log of 11-29, 14:48:05.851 on). The roach keeper's guard
+    /// against nails from below, up as the player it goes after comes under it, put it 1.0 away (the user's log of
+    /// 11-28, 16:43:59.927). And the shots of a mosquito, which the state that fires it off tells it before it does,
+    /// set it going as it went before that, and so stopped it (from the game's files, 12-01).
+    /// </summary>
+    private static bool OnlyWatches(Fsm fsm) {
+        return fsm.States.All(
+            state => state.Actions.All(
+                action => WatchingActionTypes.Contains(action.GetType().Name) || ActsOnAnotherObject(fsm, action) ||
+                          action is HutongGames.PlayMaker.Actions.SendMessage {
+                              functionCall.FunctionName: NailImmunityMessage
+                          }
+            )
+        );
+    }
+
+    /// <summary>
+    /// Whether an action does what it does to another object than its creature and the object of its state machine,
+    /// as one of the kinds that do it to the object they are given alone (see <see cref="ObjectActionTypes"/>).
+    /// </summary>
+    private static bool ActsOnAnotherObject(Fsm fsm, FsmStateAction action) {
+        var type = action.GetType();
+        if (!ObjectActionTypes.Contains(type.Name)) {
+            return false;
+        }
+
+        if (!ObjectFields.TryGetValue(type, out var field)) {
+            field = type.GetField(
+                "gameObject", BindingFlags.Instance | BindingFlags.Public | BindingFlags.IgnoreCase
+            );
+            ObjectFields[type] = field;
+        }
+
+        var owner = fsm.GameObject;
+        if (owner == null) return false;
+        var thing = field?.GetValue(action) switch {
+            FsmOwnerDefault each => fsm.GetOwnerDefaultTarget(each),
+            FsmGameObject each => each.Value,
+            _ => owner
+        };
+        return thing != owner && thing != (OwnCreatures.Owning(owner) ?? owner);
+    }
+
+    /// <summary>
+    /// Whether a creature that every game runs by itself goes on from a step of the scene host's as the scene host's
+    /// did, turned, as fast, falling and walking as there, and put where that one was, unless it stays where it is (see
+    /// <see cref="StaysWhereItIs"/>): a step of a state machine that makes its moves (see MakesMoves), which no blow of
+    /// another player than the scene host's set off there. The game takes what a blow sets off at once, the stun that
+    /// it counts too, as the knockback of the blow starts, which moves the creature only over the next moment: as it
+    /// was there as it took such a step is as it was before the knockback. The game of the player who struck had the
+    /// blow and its knockback a moment before the step came, and so had every other game, which that player's game told
+    /// of the blow at once: each goes on from such a step as its creature goes (USER 11-19 "击退本身已经不把怪拉回去了。晕倒凭
+    /// 什么在还没击退的时候就把位置发过来？").
+    /// </summary>
+    private bool MovesAt(Fsm fsm, CoopSaveUpdate update) {
+        return MakesMoves(fsm) && update.PartCount != OwnStruckPart && !IsAuxiliaryStep(fsm, update);
+    }
+
+    private bool IsAuxiliaryStep(Fsm fsm, CoopSaveUpdate update) =>
+        CreatureMotion.IsAuxiliary(fsm.Name, update, update.PartCount is 0 or OwnStruckPart or OwnHostStruckPart) &&
+        HasSeparateControl(fsm);
+
+    // The host samples scale before SwitchState runs the previous state's exit actions.
+    private static float FacingBeforeMove(Fsm fsm, CoopSaveUpdate step) {
+        var scale = step.Values[2];
+        if (step.PartCount != 0 || step.PartnerKey.Length == 0 || step.PartnerKey == fsm.ActiveStateName ||
+            fsm.GetState(step.StateName) is not { } into || !UsesFacingForSpeed(fsm, into) ||
+            fsm.GetState(step.PartnerKey) is not { } from) {
+            return scale;
+        }
+
+        return CreatureMotion.FacingBeforeExit(scale, FlipsOnExit(fsm, from), FlipsOnExit(fsm, fsm.ActiveState));
+    }
+
+    private static bool UsesFacingForSpeed(Fsm fsm, FsmState state) =>
+        Array.Exists(state.Actions, action =>
+            action is HutongGames.PlayMaker.Actions.SetVelocityByScale { Enabled: true, gameObject: { } target } &&
+            fsm.GetOwnerDefaultTarget(target) == fsm.GameObject);
+
+    private static bool FlipsOnExit(Fsm fsm, FsmState? state) {
+        var flips = false;
+        if (state == null) return false;
+        foreach (var action in state.Actions) {
+            if (action is HutongGames.PlayMaker.Actions.FlipScaleOnExit {
+                Enabled: true, flipHorizontally: true, gameObject: { } target
+            } && fsm.GetOwnerDefaultTarget(target) == fsm.GameObject) {
+                flips = !flips;
+            }
+        }
+
+        return flips;
+    }
+
+    private bool HasSeparateControl(Fsm fsm) =>
+        MachineKeys.SeparateControl(fsm) is { } control && MakesMoves(control);
+
+    /// <summary>
+    /// Whether a creature that every game runs by itself takes a step of the scene host's that it goes on from as that
+    /// one did (see <see cref="MovesAt"/>) where it is here: a step that a blow of the scene host's player set off
+    /// there or that strikes back at a blow, but of one out of sight here (see <see cref="IsUnseen"/>), and one
+    /// whose move puts it at a place of its own (see <see cref="KeepsItsPlace"/>). The knight that a slash of the
+    /// user's stunned in its run-up had run on past the user in Luminary's game, faced the other way there and was
+    /// thrown off the other way into its stun (Luminary's log of 11-19, 20:39:14.575; USER "第一次瘫痪，我是向右飞针的，但是我朋友那边boss是向
+    /// 左弹开虚弱的"): it faces as there now, and looks at the player beside it as there.
+    /// </summary>
+    private bool StaysWhereItIs(Fsm fsm, CoopSaveUpdate update) {
+        return update.PartCount is OwnHostStruckPart or OwnStrikeBackPart && !IsUnseen(fsm.GameObject) ||
+               KeepsItsPlace(fsm, update);
+    }
+
+    /// <summary>
+    /// Whether a step of the scene host's takes a creature that every game runs by itself through a catch of a player,
+    /// or another move that the game of the player it acts on leads (see CoopSave.OwnLedMoves): it plays where the
+    /// scene host's was, as that player is there with it.
+    /// </summary>
+    private bool IsOfACatch(Fsm fsm, CoopSaveUpdate update) {
+        return _ledMoves.ContainsKey(fsm) || CatchStateOf(fsm, fsm.GetState(update.StateName)) != null;
+    }
+
+    /// <summary>
+    /// Whether a creature that every game runs by itself is near enough to where that of another game was, as that game
+    /// tells of it, to go on from where it is here (see <see cref="OwnCreatureNear"/>; USER 12-01 "着重于演出的，就并不需要卡的这么死").
+    /// Not one out of sight here (see <see cref="IsUnseen"/>), nor one that a member who has just come in is told of.
+    /// Its next move uses the scene host's position.
+    /// </summary>
+    private static bool StaysNear(GameObject creature, CoopSaveUpdate update) {
+        return update.PartCount != OwnToldPart &&
+               Vector2.Distance(creature.transform.position, new Vector2(update.Values[0], update.Values[1])) <=
+               OwnCreatureNear && !IsUnseen(creature);
+    }
+
+    /// <summary>
+    /// Whether a creature that every game runs by itself is out of sight here, its picture switched off, like one under
+    /// the ground or in the middle of a leap out of the room: nobody sees it put where the scene host's was, and what
+    /// it does next comes out there, as a stun or a corpse.
+    /// </summary>
+    private static bool IsUnseen(GameObject creature) {
+        return creature.TryGetComponent<Renderer>(out var look) && !look.enabled;
+    }
+
+    /// <summary>
+    /// Whether a step of the scene host's that a creature goes on from as the scene host's did (see MovesAt) leaves it
+    /// where it is, however far from there, and leant as it is, as its move puts it at a place of its own (see
+    /// <see cref="PutsItselfOnItsWay"/>): not one that tells a member who has just come in where it is.
+    /// </summary>
+    private bool KeepsItsPlace(Fsm fsm, CoopSaveUpdate update) {
+        return update.PartCount != OwnToldPart && MovesAt(fsm, update) && PutsItselfOnItsWay(fsm, update.StateName);
+    }
+
+    /// <summary>
+    /// Whether a step of the scene host's into a state takes a state machine, on the one way that it goes on from there
+    /// by itself and through no state whose way on the others wait for, to an action that puts its creature at a place
+    /// of its own, as a whole: a place in the values of its state machine, which come as in every game, or by where a
+    /// part of its own is, which is where it is there too, and none that an action on the way found by where a player
+    /// is or where it is itself (see <see cref="FindsAPlace"/>). The move takes it there from where it is here, as from
+    /// where it was there: put where the scene host's was as the step came, a blade of the boss at the end of the
+    /// second act, a moment behind, still on its way back to its hand here as its next strike came, jumped to where it
+    /// was there, up to 9.7 away, and flew from there to where it strikes from, which its hand had set as there
+    /// (Luminary's log of 11-22, 20:48:39.133; USER 11-23 "那指刃不就是只是要正常走下一招飞过去吗", "为啥要瞬移过去").
+    /// </summary>
+    private bool PutsItselfOnItsWay(Fsm fsm, string stateName) {
+        if (!_putsItself.TryGetValue((fsm, stateName), out var puts)) {
+            puts = PutsItselfAtItsOwnPlace(fsm, stateName);
+            _putsItself[(fsm, stateName)] = puts;
+        }
+
+        return puts;
+    }
+
+    /// <summary>
+    /// See <see cref="PutsItselfOnItsWay"/>: what an action on the way finds of where a player or the creature itself
+    /// is, and what the actions after it work out from that, is followed to the first action that puts the creature
+    /// at a place.
+    /// </summary>
+    private bool PutsItselfAtItsOwnPlace(Fsm fsm, string stateName) {
+        var owner = fsm.GameObject;
+        var found = new HashSet<string>();
+        var seen = new HashSet<FsmState>();
+        for (var state = fsm.GetState(stateName); state != null && seen.Count < MaxWayInSteps && seen.Add(state);) {
+            foreach (var action in state.Actions) {
+                if (!action.Enabled) {
+                    continue;
+                }
+
+                if (PlaceItPutsItselfAt(action, owner) is { } place) {
+                    return !place.Exists(found.Contains);
+                }
+
+                if (FindsAPlace(action, owner) || VariablesOf(action, false).Any(found.Contains)) {
+                    found.UnionWith(VariablesOf(action, true));
+                }
+            }
+
+            var ways = state.Transitions.Where(each => TakenByItself(state, each)).ToList();
+            if (GoesByPlayers(state) || ChoosesByOwnValue(state) || ways.Count != 1) {
+                return false;
+            }
+
+            state = ways[0].ToFsmState ?? fsm.GetState(ways[0].ToState);
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// The variables of the place where an action puts the creature whose state machine runs it, at once or over a
+    /// while, as a whole and not only along one side, or null for an action that does not: none for a place that the
+    /// action is given as it is.
+    /// </summary>
+    private static List<string>? PlaceItPutsItselfAt(FsmStateAction action, GameObject owner) {
+        var (thing, place) = action switch {
+            HutongGames.PlayMaker.Actions.SetPosition set => (set.gameObject, WholePlace(set.vector, set.x, set.y)),
+            HutongGames.PlayMaker.Actions.SetPosition2d set => (set.gameObject, WholePlace(set.vector, set.x, set.y)),
+            HutongGames.PlayMaker.Actions.AnimatePositionTo animate => (animate.gameObject,
+                animate.toValue.IsNone ? null : new NamedVariable[] { animate.toValue }),
+            _ => ((FsmOwnerDefault?) null, (NamedVariable[]?) null)
+        };
+        if (thing == null || place == null || action.Fsm.GetOwnerDefaultTarget(thing) != owner) {
+            return null;
+        }
+
+        return place.Where(each => each.UseVariable && each.Name.Length > 0).Select(each => each.Name).ToList();
+    }
+
+    /// <summary>
+    /// The variables of a place that an action is given as a whole or along both sides, or null for one that it is
+    /// given only along one side, or not at all.
+    /// </summary>
+    private static NamedVariable[]? WholePlace(NamedVariable whole, FsmFloat x, FsmFloat y) {
+        return !whole.IsNone || !x.IsNone && !y.IsNone ? [whole, x, y] : null;
+    }
+
+    /// <summary>
+    /// Whether what an action keeps may come of something that each game has elsewhere: where a player is, by an action
+    /// that looks at the players (see <see cref="LooksAtPlayers"/>), or anything that it reads of the creature itself,
+    /// like where it is or what a ray cast from it hits, or of a thing that is not its own. What it reads of a part of
+    /// its own, like where the hand of a blade is, is as there (review of 06e0bad: only where a thing is counted).
+    /// </summary>
+    private static bool FindsAPlace(FsmStateAction action, GameObject owner) {
+        if (LooksAtPlayers(action)) {
+            return true;
+        }
+
+        var creature = OwnCreatures.Owning(owner);
+        foreach (var field in action.GetType().GetFields(BindingFlags.Instance | BindingFlags.Public)) {
+            if (field.Name.StartsWith("store", StringComparison.OrdinalIgnoreCase)) {
+                continue;
+            }
+
+            GameObject? thing;
+            switch (field.GetValue(action)) {
+                case FsmOwnerDefault each:
+                    thing = action.Fsm.GetOwnerDefaultTarget(each);
+                    break;
+                case FsmGameObject { IsNone: false } each:
+                    thing = each.Value;
+                    break;
+                default:
+                    continue;
+            }
+
+            if (thing == null || thing == owner || OwnCreatures.Owning(thing) != creature) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// The variables that an action is given, or of those only the ones that it keeps what it works out in: where it
+    /// keeps a result, like storeResult, the one that it works on, like floatVariable, and every one of an action that
+    /// reads something, like where a thing is, but for how deep a thing is, which is no place.
+    /// </summary>
+    private static IEnumerable<string> VariablesOf(FsmStateAction action, bool kept) {
+        var type = action.GetType();
+        var reads = type.Name.StartsWith("Get", StringComparison.Ordinal);
+        foreach (var field in type.GetFields(BindingFlags.Instance | BindingFlags.Public)) {
+            if (field.GetValue(action) is not NamedVariable { UseVariable: true, Name.Length: > 0 } variable ||
+                kept && field.Name.Equals("z", StringComparison.OrdinalIgnoreCase)) {
+                continue;
+            }
+
+            if (!kept || reads || field.Name.StartsWith("store", StringComparison.OrdinalIgnoreCase) ||
+                field.Name.EndsWith("Result", StringComparison.OrdinalIgnoreCase) ||
+                field.Name.EndsWith("Variable", StringComparison.OrdinalIgnoreCase)) {
+                yield return variable.Name;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Whether a state machine of a creature that every game runs by itself gets by itself from the state it is in to a
+    /// state that the scene host's went to: by ways that the states take by what they do themselves, as their actions
+    /// finish or as one of them sends them on, through no state whose way on the others wait for (see IsWaitedFor) but
+    /// by the end of the run at the player it goes after that it is in now (see EndsRun), and into none that picks a
+    /// part of the room or puts something where the player is, whose way in waits for the scene host's step (see
+    /// PicksAPart, PlacesByPlayer). Not by a way out of the state it is in that only tests as the state starts take,
+    /// which are through here, as the great bone flyer goes on slamming where the scene host's ended (see
+    /// TestsOnlyAtStart). It is a moment behind, and goes the same way as fast. Kept to get to by itself, a step into a
+    /// state that puts something where the player is would stand where its way in was held, as a state finishes only
+    /// once, until the scene host's next step or a second later, and then jump on through it (review of eac9c4f).
+    /// Or it gets there by a way that another state machine of the creature is on its way here to tell it (see
+    /// <see cref="ToldOnTheWay"/>).
+    /// </summary>
+    private bool ReachesByItself(Fsm fsm, string stateName) {
+        return Reaches(fsm, stateName, []) ||
+               ToldOnTheWay(fsm) is { Count: > 0 } told && Reaches(fsm, stateName, told);
+    }
+
+    /// <summary>
+    /// Whether a state machine of a creature that every game runs by itself gets from the state it is in to another
+    /// (see <see cref="ReachesByItself"/>), with the events that it is told on the way, each of which takes it on
+    /// whatever its state goes by.
+    /// </summary>
+    private bool Reaches(Fsm fsm, string stateName, HashSet<string> told) {
+        return fsm.ActiveState is { } from && !_heldOwnSteps.ContainsKey(fsm) &&
+               WayOnLeadsTo(fsm, from, stateName, told, true);
+    }
+
+    private bool WayOnLeadsTo(Fsm fsm, FsmState from, string stateName, HashSet<string> told, bool startsAtActive) {
+        var seen = new HashSet<FsmState> { from };
+        var next = new Queue<FsmState>();
+        next.Enqueue(from);
+        while (next.Count > 0) {
+            var state = next.Dequeue();
+
+            // Out of a state that goes by where the players are, only by the end of the run at the player it goes after
+            // that it is in now, or by a way that the state takes by what the creature does itself, which each game
+            // takes by itself (see EndsRun, GoesOnByItself)
+            var byValue = ChoosesByOwnValue(state);
+            var byPlayers = GoesByPlayers(state);
+            IEnumerable<FsmTransition> ways = told.Count == 0
+                ? state.Transitions
+                : state.Transitions.Concat(fsm.GlobalTransitions.Where(each => told.Contains(each.EventName)));
+            foreach (var transition in ways) {
+                if ((transition.ToFsmState ?? fsm.GetState(transition.ToState)) is not { } to ||
+                    !told.Contains(transition.EventName) &&
+                    (byValue || byPlayers && !(startsAtActive && state == from && EndsRun(fsm, transition.EventName)) &&
+                     !GoesOnByItself(state, transition.EventName) || !TakenByItself(state, transition) ||
+                     state == from && TestsOnlyAtStart(state, transition.EventName) || PicksAPart(to) ||
+                     PlacesByPlayer(to))) {
+                    continue;
+                }
+
+                if (to.Name == stateName) {
+                    return true;
+                }
+
+                if (seen.Count < MaxWayInSteps && seen.Add(to)) {
+                    next.Enqueue(to);
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// The events that other state machines of a creature that every game runs by itself, or of its maker or a summon
+    /// of it (see OwnCreatures.AreKin), tell a state machine of it in the steps of the scene host's that they kept (see
+    /// <see cref="KeepOwnStep"/>), but for those on a way or in a move of their own, or in one that another player's
+    /// game leads, whose kept steps may be past (review of 410e06d): it is told once they get there, and waits for the
+    /// scene host's step then, which it keeps until it does, or until they are past that here (see
+    /// <see cref="UpdateKeptSteps"/>). Taken as it came, such a step was ahead of the creature: the brawler of the
+    /// coral, 0.7 s behind, was told there to break the spikes in its way as it still drew itself up for its jump here,
+    /// and to stop it again as it had just left the ground, and broke none of them in the jump (Luminary's log of
+    /// 11-29, 19:46:30.845 to 19:46:32.212). So were 74 steps of that evening more than 0.05 s ahead of what told them.
+    /// </summary>
+    private HashSet<string> ToldOnTheWay(Fsm fsm) {
+        var events = new HashSet<string>();
+        foreach (var pair in _keptOwnSteps) {
+            var teller = pair.Key;
+            if (teller == fsm || teller.FsmComponent == null || _ownWays.Contains(teller) ||
+                _ledMoves.ContainsKey(teller) || PlaysOwnMove(teller) || !OwnCreatures.AreKin(
+                    OwnCreatures.Owning(teller.GameObject), OwnCreatures.Owning(fsm.GameObject)
+                )) {
+                continue;
+            }
+
+            foreach (var action in pair.Value.SelectMany(kept => teller.GetState(kept.Step.StateName).Actions)) {
+                if (action.Enabled && TellOf(action) is ({ } target, { Length: > 0 } sent, _) &&
+                    sent != FsmEvent.Finished.Name && GoesTo(teller, target, fsm)) {
+                    events.Add(sent);
+                }
+            }
+        }
+
+        return events;
+    }
+
+    /// <summary>
+    /// Whether what a state machine sends somewhere goes to another state machine, as it goes to the object of that
+    /// one, or to it there by name.
+    /// </summary>
+    private static bool GoesTo(Fsm sender, FsmEventTarget target, Fsm fsm) {
+        return target.target switch {
+            FsmEventTarget.EventTarget.GameObject => true,
+            FsmEventTarget.EventTarget.GameObjectFSM => target.fsmName?.Value == fsm.Name,
+            _ => false
+        } && sender.GetOwnerDefaultTarget(target.gameObject) == fsm.GameObject;
+    }
+
+    /// <summary>
+    /// Whether a state takes a way only by tests that it makes once as it starts (see TestActionTypes), or by rays that
+    /// it casts once as it starts, not as its actions finish too. Such a ray hit the ground in one game and not in the
+    /// other: the sentry that scuttles off before a leap leapt at once there, scuttled on here, and was put back 5.1
+    /// once it was through (the user's log of 11-29, 20:33:34.579).
+    /// </summary>
+    private static bool TestsOnlyAtStart(FsmState state, string eventName) {
+        var sends = Array.FindAll(state.Actions, action => SendsIn(action, eventName) != null);
+        return eventName != FsmEvent.Finished.Name && sends.Length > 0 && Array.TrueForAll(
+            sends, action => (TestActionTypes.Contains(action.GetType().Name) ||
+                              action is HutongGames.PlayMaker.Actions.RayCast2d
+                                  or HutongGames.PlayMaker.Actions.RayCast2dV2) && GamePatcher.LooksOnce(action)
+        );
+    }
+
+    /// <summary>
+    /// Whether a state takes a way out of it by what it does itself: as its actions finish, as one of them sends it on
+    /// that way, or as one of them picks one of its ways at random. Not as something touches it, which a trigger or a
+    /// collision tells: what touches it may be a player, whom each game has elsewhere (review: a falling rock that
+    /// broke on the scene host's player there fell on here).
+    /// </summary>
+    private static bool TakenByItself(FsmState state, FsmTransition transition) {
+        if (transition.EventName == FsmEvent.Finished.Name) {
+            return true;
+        }
+
+        foreach (var action in state.Actions) {
+            var kind = action.GetType().Name;
+            if (!action.Enabled || kind.StartsWith("Trigger", StringComparison.Ordinal) ||
+                kind.StartsWith("Collision", StringComparison.Ordinal)) {
+                continue;
+            }
+
+            if (action is HutongGames.PlayMaker.Actions.RandomEvent) {
+                return true;
+            }
+
+            foreach (var field in EventFieldsOf(action.GetType())) {
+                var value = field.GetValue(action);
+                if (value is FsmEvent sent && sent.Name == transition.EventName ||
+                    value is FsmEvent[] events && Array.Exists(events, each => each?.Name == transition.EventName)) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Whether a state chooses its way on by a value that each game has for itself, other than the scene host's or at
+    /// another moment: the scene host's is the one.
+    ///
+    /// A count: one of its actions decides where it goes by a number that a state of its state machine adds to once as
+    /// it starts (see HitCounters.CountedBy), like the blows that the boss at the end of the second act took since it
+    /// was last stunned, but at the check of a blow that the creature repeats by itself, whose count is alike in every
+    /// game (see ChecksRepeat). Each game takes in the blows of every player, its own player's at once and the others'
+    /// as they come, and counts some of them in another state than the others, so that a count is full at another blow
+    /// in each game (review: the striker's game stunned the boss at a blow of its own, and played the stun again as the
+    /// scene host's step came). So is how many objects there are under one (GetChildCount), like the flies that a
+    /// conductor made, under the object of the dead ones, which each game has more or fewer of for a moment as a fly
+    /// dies at another moment there, and calls back.
+    ///
+    /// Its health, as it reads it to choose a part of its fight by (GetHP): it comes under the mark of the next part at
+    /// another blow in each game, and the giant driller, a blow short of it in one game, chose a move of its first part
+    /// there while the scene host's roared into its second (review of d71f2ce; USER 11-17 "我说白了血条听房主的"). What
+    /// it does as it has none goes by the scene host's word that it has none (see CoopSave.OwnHealth).
+    ///
+    /// The save of the player of the game (a test of PlayerData, or what GetPlayerData stores), which differs between
+    /// players: the last judge, at the first sight of the player, threw its censer in a game whose player had never met
+    /// it and waited in the other's (review of 556ca6e). So does what the player has on (CheckIfToolEquipped): the
+    /// shaman of the swamp swallows a bomb into the burst of poison where the player has the pouch on, and a game whose
+    /// player had not would burst it plain, to be put back into the swallow as the scene host's step came. A bomb of
+    /// another player than the scene host's is theirs, and so is the move that swallows it, which their game leads (see
+    /// CoopSave.OwnTells, LeadsMoveByWhatPlayerHas).
+    ///
+    /// A value that a machine of the room that runs by the scene host's word sets on its state machine (see
+    /// <see cref="MachineSetValues"/>), like the flag by which the foremen of the docks leap out of the way of the lava
+    /// that the fall of their fight pours. A game that follows the scene host's starts each round of such a machine at
+    /// the scene host's word, a moment late, and sets the value as late: its foremen, back at their rest in that
+    /// moment, found the lava still coming and leapt away from lava that the scene host's foremen knew was gone, to be
+    /// put back at the scene host's next step (review of 790db7f). So too one that a creature that every game runs by
+    /// itself sets on it at a moment of each game's own, as at its death: a juror of the court of the crows takes one
+    /// off the count of the summoned as it falls, by which their father calls more, and a juror felled by a blow of
+    /// one game's player a moment before the scene host's game had it fall, or after, made the father call there and
+    /// not in the other.
+    ///
+    /// A value that it reads off a state machine of another object (GetFsmBool, GetFsmInt, GetFsmFloat), like one of
+    /// the room that each game runs by itself: the flower boss of the dream room leaves its brambles where the platform
+    /// that a player who fell on them comes back up on is up, which each game has for its own player. The scene host's
+    /// boss, its player on the platform, left them, while the other game's went on to bring them down by itself, and
+    /// was set onto the scene host's later steps past the step that brings them up again: the spikes on its walls
+    /// stood otherwise than in the scene host's game until the next leap (review of b37f128).
+    ///
+    /// A value that it reads off a state machine of its own creature that watches the players (see
+    /// <see cref="WatchedValueStoredBy"/>), like how long a player has stood above a roach, by which the roach chooses
+    /// whether it barks up at them and then leaps up or runs off: the watcher goes in and out at the scene host's
+    /// steps, but counts by the frames of each game, a moment behind there, and each game chose by its own count
+    /// (USER 11-29 "可是巡逻怪看到人了这种在之前不就应该归入看人出招那类里？为什么之前没有由房主判断").
+    /// </summary>
+    private bool ChoosesByOwnValue(FsmState state) {
+        if (ChecksRepeat(state)) {
+            return false;
+        }
+
+        var own = OwnValuesOf(state.Fsm);
+        foreach (var action in state.Actions) {
+            if (action.Enabled && Entity.Action.FsmReader.ChoosesWhereItGoes(action) &&
+                (LooksAtWhatPlayerHas(action) ||
+                 Entity.Action.FsmReader.ValueVariablesOf(action).Any(own.Contains))) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// The variables of a state machine of a creature that every game runs by itself that hold a value that each game
+    /// has for itself (see <see cref="ChoosesByOwnValue"/>), found once for each state machine.
+    /// </summary>
+    private HashSet<string> OwnValuesOf(Fsm fsm) {
+        if (_ownValues.TryGetValue(fsm, out var own)) {
+            return own;
+        }
+
+        own = [..GivenValuesOf(fsm)];
+        foreach (var each in fsm.States) {
+            foreach (var action in each.Actions) {
+                if (HitCounters.CountedBy(action) is { Length: > 0 } name) {
+                    own.Add(name);
+                }
+            }
+        }
+
+        _ownValues[fsm] = own;
+        return own;
+    }
+
+    /// <summary>
+    /// The variables of a state machine of a creature that every game runs by itself that hold a value that something
+    /// else gives each game, rather than a count that its states keep (see <see cref="ChoosesByOwnValue"/>), found once
+    /// for each state machine.
+    /// </summary>
+    private HashSet<string> GivenValuesOf(Fsm fsm) {
+        if (_givenValues.TryGetValue(fsm, out var given)) {
+            return given;
+        }
+
+        given = [];
+        foreach (var each in fsm.States) {
+            foreach (var action in each.Actions) {
+                if (OwnValueStoredBy(action) is { UseVariable: true, Name.Length: > 0 } stored) {
+                    given.Add(stored.Name);
+                }
+
+                if (WatchedValueStoredBy(action, fsm) is { UseVariable: true, Name.Length: > 0 } watched) {
+                    given.Add(watched.Name);
+                }
+            }
+        }
+
+        var machineValues = MachineSetValues(fsm.GameObject.scene);
+        if (fsm.Name is { Length: > 0 } name && machineValues.TryGetValue(name, out var machineVariables)) {
+            given.UnionWith(machineVariables);
+        }
+
+        _givenValues[fsm] = given;
+        return given;
+    }
+
+    /// <summary>
+    /// Whether an action looks at what the player of the game has: their save (a test of PlayerData) or what they have
+    /// on (CheckIfToolEquipped).
+    /// </summary>
+    private static bool LooksAtWhatPlayerHas(FsmStateAction action) {
+        return action.GetType().Name.IndexOf("PlayerData", StringComparison.OrdinalIgnoreCase) >= 0 ||
+               action is HutongGames.PlayMaker.Actions.CheckIfToolEquipped;
+    }
+
+    /// <summary>
+    /// Whether a state chooses its way on by what the player of the game has (see <see cref="LooksAtWhatPlayerHas"/>).
+    /// </summary>
+    private static bool ChoosesByWhatPlayerHas(FsmState state) {
+        return state.Actions.Any(
+            action => action.Enabled && Entity.Action.FsmReader.ChoosesWhereItGoes(action) &&
+                      LooksAtWhatPlayerHas(action)
+        );
+    }
+
+    /// <summary>
+    /// The variable in which an action stores a value that each game has for itself (see
+    /// <see cref="ChoosesByOwnValue"/>), or null for one that stores none.
+    /// </summary>
+    private static NamedVariable? OwnValueStoredBy(FsmStateAction action) {
+        return action switch {
+            HutongGames.PlayMaker.Actions.GetChildCount get => get.storeResult,
+            HutongGames.PlayMaker.Actions.GetHP get => get.storeValue,
+            HutongGames.PlayMaker.Actions.GetPlayerDataBool get => get.storeValue,
+            HutongGames.PlayMaker.Actions.GetPlayerDataInt get => get.storeValue,
+            HutongGames.PlayMaker.Actions.GetPlayerDataFloat get => get.storeValue,
+            HutongGames.PlayMaker.Actions.GetFsmBool get when ReadsAnother(get.gameObject) => get.storeValue,
+            HutongGames.PlayMaker.Actions.GetFsmInt get when ReadsAnother(get.gameObject) => get.storeValue,
+            HutongGames.PlayMaker.Actions.GetFsmFloat get when ReadsAnother(get.gameObject) => get.storeValue,
+            _ => null
+        };
+    }
+
+    /// <summary>
+    /// The variable in which an action stores a value that it reads off another state machine of its own creature that
+    /// only watches the players (see <see cref="OnlyWatches"/>), with a state that goes by where they are (see
+    /// <see cref="ChoosesByOwnValue"/>), or null for one that stores none.
+    /// </summary>
+    private NamedVariable? WatchedValueStoredBy(FsmStateAction action, Fsm fsm) {
+        if (MachineRead(action) is not { } read || ReadsAnother(read.Owner) ||
+            read.Machine.Value is not { Length: > 0 } name || name == fsm.Name) {
+            return null;
+        }
+
+        foreach (var machine in fsm.GameObject.GetComponents<PlayMakerFSM>()) {
+            if (machine.FsmName == name && OnlyWatches(machine.Fsm) && machine.Fsm.States.Any(HasLookAtPlayers)) {
+                return read.Stored;
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// The object and the state machine that an action reads a variable off (GetFsmBool, GetFsmInt, GetFsmFloat), with
+    /// the variable that it stores the value in, or null for an action that reads none.
+    /// </summary>
+    private static (FsmOwnerDefault Owner, FsmString Machine, NamedVariable Stored)? MachineRead(
+        FsmStateAction action
+    ) {
+        return action switch {
+            HutongGames.PlayMaker.Actions.GetFsmBool get => (get.gameObject, get.fsmName, get.storeValue),
+            HutongGames.PlayMaker.Actions.GetFsmInt get => (get.gameObject, get.fsmName, get.storeValue),
+            HutongGames.PlayMaker.Actions.GetFsmFloat get => (get.gameObject, get.fsmName, get.storeValue),
+            _ => null
+        };
+    }
+
+    /// <summary>
+    /// Whether an action that reads a variable of a state machine reads one of another object than its own.
+    /// </summary>
+    private static bool ReadsAnother(FsmOwnerDefault owner) {
+        return owner.OwnerOption != OwnerDefaultOption.UseOwner;
+    }
+
+    /// <summary>
+    /// Whether a part of a creature that every game runs by itself takes the steps of a state machine of its own as the
+    /// creature does (see <see cref="OnOwnCreatureStep"/>): one that looks at a player, like a hand of the boss at the
+    /// end of the second act, which aims its blades where the player it goes after stands, and might take the other
+    /// side of them in another game, which has them a little elsewhere, or that picks the creature that its creature
+    /// fights (see StandsForFought). The rest of them, which roll the same in every game and do what the creature tells
+    /// them, go as the game has them.
+    /// </summary>
+    private static bool TakesOwnSteps(PlayMakerFSM machine) {
+        return OwnCreatures.IsPart(machine.gameObject) &&
+               (SharedDice.Aims(machine) || FoughtBy(machine.Fsm).Count > 0);
+    }
+
+    /// <summary>
+    /// The event by which a state machine goes from the state it is in to the given state, the way the game has it:
+    /// straight, or through a state that does its part and finishes into it, like the step that stops a crab's walk
+    /// before its song. A way straight there goes first: the map seller's throw back finishes into her leaving, which
+    /// her look at the player she goes after takes her to straight, and a game that went through it threw a ring that
+    /// the scene host's never did (the user's log of 11-21). Null when no way out of its state, nor out of every state,
+    /// leads there.
+    /// </summary>
+    private static FsmEvent? WayInto(Fsm fsm, string target) {
+        // A way out that leads nowhere, which the game's state machines have, is no way there
+        var ways = fsm.ActiveState.Transitions.Concat(fsm.GlobalTransitions).ToList();
+        foreach (var transition in ways) {
+            if (transition.ToState == target && fsm.GetState(target) != null) {
+                return transition.FsmEvent;
+            }
+        }
+
+        foreach (var transition in ways) {
+            if (fsm.GetState(transition.ToState) is { Transitions: [var only] } &&
+                only.EventName == FsmEvent.Finished.Name && only.ToState == target) {
+                return transition.FsmEvent;
+            }
+        }
+
+        return null;
+    }
+}

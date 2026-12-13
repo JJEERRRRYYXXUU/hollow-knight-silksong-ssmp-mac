@@ -1,0 +1,587 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using HutongGames.PlayMaker;
+using HutongGames.PlayMaker.Actions;
+using SSMP.Game.Client.Entity;
+using SSMP.Networking.Packet.Data;
+using UnityEngine;
+using Logger = SSMP.Logging.Logger;
+
+namespace SSMP.Game.Client.Save;
+
+// SSMP.Fsm hides the Fsm type of PlayMaker in this namespace
+using Fsm = HutongGames.PlayMaker.Fsm;
+
+/// <summary>
+/// What a creature that every game runs by itself does as something outside it tells it to: a part of the room that the
+/// player of this game came into, like the ground under the bats that wakes them, the player's own harpoon, another
+/// creature or an alarm of the room. The game that is told plays it at once, as a game of one does, and a game that
+/// follows the scene host's tells that game of it, whose creature is told the same, with what told it set on it there,
+/// as if its own part of the room told it now, and which every other game takes as a step of the scene host's (USER
+/// 11-25 "就本地先演，本地的怪本来就是活的"). Before, a game that follows the scene host's held such a step for the scene
+/// host's, which never came where only its own player had come into the part of the room: no part of a room feels the
+/// figure of a partner. What tells it may have set it somewhere and set the way it goes first: a part of a room that a
+/// player of the ward sets off by taking what lies there puts the husk that lies in wait at the hole it leaps out of,
+/// and sets the way of its leap, before it tells it to leap, which only the game of that player has: a creature far
+/// from where it was in the game that was told, or out of sight, is put there first (see StaysNear).
+///
+/// What tells it in every game, like another creature that every game runs by itself, comes to the scene host's game
+/// both by itself and at the word of each other game, and is played there once: whichever comes first (see
+/// <see cref="TellTakenAlready"/>). Not what a state machine of that game's player tells it, like that their harpoon
+/// took it, nor what a state machine of its own that each game runs by itself does, like the one that sees the harpoon
+/// of that game's player coming, which each game tells it of its own player: one of two players a moment after
+/// another's went nowhere (review of 4aae450; see <see cref="ToldByLocalPlayer"/>). Such a tell is answered at that
+/// player in every game, as a blow of theirs is (see GamePatcher.AnswerWound): the flying bomb of the under rooms dies
+/// to a harpoon in the direction that the player faces, and in the scene host's game, which read its own player's
+/// facing, the one that the harpoon of another killed flew the other way and burst 24.9 from there (USER 11-30
+/// "有个遭遇战会放一个炸弹的齿轮怪两边出的位置明显不一样"). What its own state machines and parts tell one another stays as
+/// before, the scene host's step, taken once what tells it is as far here (see ToldOnTheWay): what one of them tells
+/// another there may go by where the players are.
+///
+/// A machine of the room that picks at random which creature it tells picks in each game by itself, another than in the
+/// next one, as the creatures that lie there differ: what it tells is the scene host's step too (see
+/// <see cref="PicksWhomItTells"/>). Taken as told, the rocks and boulders that some fights let fall fell twice over in
+/// every game, those that this game picked and those that the scene host's did (46 of the 56 that fell so in the game
+/// that followed on 11-29; USER 11-30 "其他的不一致也找一下？我感觉还蛮多的"). Those rocks and boulders, and the needles
+/// and stalactites that such machines let out, are no creatures now, but parts of the room that each game runs alone,
+/// which every game lets out by its own machine (see EntityRegistryEntry.EachGameAlone; USER 12-02).
+///
+/// Nor is a blow of that game's player told so, though a state machine of theirs makes it, as their harpoon does in a
+/// step of its own: it goes to the others as the strike that it is, which they replay. Told besides, each blow of a
+/// harpoon put the scene host's creature where it was in the game of the player who struck, up to 12.0 away, and
+/// counted twice in its stun (103 such blows of 11-29; USER 11-30 "其他的不一致也找一下？我感觉还蛮多的").
+///
+/// So goes a touch of this game's player that a state machine of the creature feels itself, as what it watches feels
+/// them come in (see <see cref="FeltByLocalPlayer"/>).
+/// </summary>
+internal partial class CoopSave {
+    /// <summary>
+    /// What an update of a creature that every game runs by itself is when a game that follows the scene host's tells
+    /// that game that something outside the creature told a state machine of it to go on there, with the event (see
+    /// <see cref="TellOwnTell"/>): the scene host's game takes it (see <see cref="TakeOwnTell"/>).
+    /// <see cref="CoopSaveUpdate.Key"/> is <see cref="PlayersTellKey"/> for a tell that only that game has of its
+    /// player, <see cref="FeltTellKey"/> for a touch of that game's player that the state machine felt itself (see
+    /// <see cref="FeltByLocalPlayer"/>), which only that game has, and 0 for any other.
+    /// </summary>
+    private const ushort OwnTellPart = 16;
+
+    /// <summary>
+    /// The <see cref="CoopSaveUpdate.Key"/> of the word of what a state machine of that game's player, or one that each
+    /// game runs by itself for its own player, tells a creature (see <see cref="OwnTellPart"/>,
+    /// <see cref="ToldByLocalPlayer"/>).
+    /// </summary>
+    private const ulong PlayersTellKey = 1;
+
+    /// <summary>
+    /// The <see cref="CoopSaveUpdate.Key"/> of the word of a touch of that game's player that a state machine of a
+    /// creature felt itself (see <see cref="OwnTellPart"/>).
+    /// </summary>
+    private const ulong FeltTellKey = 2;
+
+    /// <summary>
+    /// How long, in seconds, the scene host's game takes the same tell of a state machine as played already, by itself
+    /// or at the word of a game that follows it (see <see cref="TellTakenAlready"/>).
+    /// </summary>
+    private const float OwnTellWindow = 2f;
+
+    /// <summary>
+    /// The latest tell from outside a creature that every game runs by itself that each of its state machines took in
+    /// the scene host's game: the event, when, by Time.unscaledTime, and whether at the word of another game. In a game
+    /// that follows, the event by which each took a step of the scene host's last (see
+    /// <see cref="ToldAsThereAlready"/>).
+    /// </summary>
+    private readonly Dictionary<Fsm, (string Event, float At, bool Worded)> _tellsTaken = new();
+
+    /// <summary>
+    /// The variables of a state machine that what told it in another game set on it there, while the scene host's game
+    /// tells it the same (see <see cref="TakeOwnTell"/>): the step of it that the scene host's game tells the others
+    /// first carries them, as one that something outside it tells it there does. Without them, a creature that the
+    /// game of one player has leap up out of the maggot water leapt in the game of a third player as its last leap
+    /// went.
+    /// </summary>
+    private IEnumerable<string>? _toldOnWord;
+
+    /// <summary>
+    /// Whether a state machine of a creature that every game runs by itself goes to a state as something outside the
+    /// creature tells it: another state machine than its own and those of its parts, whose event takes it there, or
+    /// one of them that each game runs by itself for its own player (see OwnCreatures.RunsInEachGame), which hears
+    /// what only this game's player does, like the throw of their harpoon. Not the creature that made it, or one that
+    /// it made, its summon (see OwnCreatures.AreKin), whose orders go by what each game has under it: a conductor
+    /// picks the fly that it sends at the player among those under it, whose order each game has otherwise as they
+    /// leave and come back, and an order taken at once in every game would send another fly in each.
+    ///
+    /// Nor a machine of the room that runs by the scene host's word, like the controller of a fight (see
+    /// CoopSave.PacedMachines): the scene host's tells the scene host's creature, whose step every other game takes. A
+    /// game that follows has the start of a fight by itself, as its player walks in, and its controller told the great
+    /// centipede to strike at the end of it, which went at once, and went to the scene host's game, whose centipede was
+    /// in the fight long since and was sent into a strike out of turn (review of e499a84). Nor one that picks at random
+    /// which creature it tells (see <see cref="PicksWhomItTells"/>).
+    /// </summary>
+    private static bool ToldFromOutside(Fsm fsm, FsmState toState, GameObject creature) {
+        return Fsm.EventData?.SentByFsm is { } teller && teller != fsm && fsm.LastTransition is { } way &&
+               way.ToState == toState.Name &&
+               (teller.GameObject is not { } tellerObject ||
+                FindMachineKind(tellerObject, teller.Name) == null && !PicksWhomItTells(teller, creature) &&
+                (!OwnCreatures.AreKin(OwnCreatures.Owning(tellerObject), OwnCreatures.Owning(creature)) ||
+                 teller.FsmComponent is { } heard && OwnCreatures.RunsInEachGame(heard)));
+    }
+
+    /// <summary>
+    /// The variables in which a state machine keeps the children that it picks at random (see
+    /// <see cref="PicksWhomItTells"/>).
+    /// </summary>
+    private static readonly ConditionalWeakTable<Fsm, string[]> RandomPicks = new();
+
+    /// <summary>
+    /// Whether a machine of the room told a creature that it picked at random, like the one that calls the creatures
+    /// of a beastfly's fight out at its summon points: each game's picks another, as the creatures that lie under it
+    /// come and go at other moments in each. Not one that sends creatures at the player of each game (see
+    /// GamePatcher.SendsAtPlayers), each of which is that player's, nor a creature, whose pick comes with the scene
+    /// host's step that makes it (see CoopSave.OwnPicks).
+    /// </summary>
+    private static bool PicksWhomItTells(Fsm teller, GameObject creature) {
+        if (teller.GameObject is not { } thing || OwnCreatures.Owning(thing) != null) {
+            return false;
+        }
+
+        if (!RandomPicks.TryGetValue(teller, out var kept)) {
+            kept = teller.States.SelectMany(state => state.Actions).OfType<GetRandomChild>()
+                .Where(pick => pick.Enabled && pick.storeResult is { UseVariable: true, Name.Length: > 0 })
+                .Select(pick => pick.storeResult.Name).Distinct().ToArray();
+            RandomPicks.Add(teller, kept);
+        }
+
+        foreach (var name in kept) {
+            if (teller.Variables.GetFsmGameObject(name).Value == creature) {
+                return !GamePatcher.SendsAtPlayers(thing);
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// The field of each kind of action that feels what touches it which says whether it feels a thing come in, stay
+    /// or leave, by type, or null for a kind without one (see <see cref="FeltByLocalPlayer"/>).
+    /// </summary>
+    private static readonly Dictionary<Type, FieldInfo?> TouchKindFields = new();
+
+    /// <summary>
+    /// The field of each kind of action that feels what touches it which says what object it feels it on, by type, or
+    /// null for a kind without one (see <see cref="FeelsOnOwner"/>).
+    /// </summary>
+    private static readonly Dictionary<Type, FieldInfo?> TouchObjectFields = new();
+
+    /// <summary>
+    /// The field of each kind of action that feels what touches it which says on what layer it feels it, by type, or
+    /// null for a kind without one (see <see cref="FeelsOnPlayerLayer"/>).
+    /// </summary>
+    private static readonly Dictionary<Type, FieldInfo?> TouchLayerFields = new();
+
+    /// <summary>
+    /// Whether a state machine of a creature that every game runs by itself, in a game that follows the scene host's,
+    /// goes to a state as it feels this game's player touch what it watches itself: a trigger or a collision of an
+    /// action of the state it is in, which this game's player came into, they or a strike of theirs, like a creature
+    /// lying dormant that sets off as they come to it. No other game feels them there: the figure of a player in
+    /// another game touches nothing that waits for one. It plays here at once, and the scene host's game is told, as of
+    /// what something outside the creature tells it here (USER 11-25 "就本地先演，本地的怪本来就是活的"), or, for a
+    /// strike, as of the touch it was (see CoopHits.OnLocalAttackTouch), which every other game replays, and which the
+    /// state machine there feels as it does here: as what a strike sets off as it is made, which this game waits for
+    /// the scene host's answer to (see AwaitsLocalBlow). Before, it went its own way here, which the scene host's game
+    /// never heard of, and was put back onto the steps of the scene host's a moment later, or waited for good for a
+    /// step of the scene host's where its state goes by where the players are. Not a player leaving what it watches,
+    /// which says nothing of the others, nor a way into a state that their leaving takes it out of again, which each
+    /// player is in or out of by themselves: told the way in and never the way out, the fog that walks with whoever
+    /// is in it went on in the scene host's game, and in every game that follows it, after this game's player walked
+    /// out, but for one that the state leaves again at once by a test of its own (see <see cref="GoesOnAtOnce"/>),
+    /// whose leaving takes it nowhere. Nor a way into a state that does something to the player itself, as each game's
+    /// strand of the silk boss catches its own player and tells the boss so; nor the start of a boss fight, which
+    /// waits for every player in its own way (see BossRoomCoop).
+    ///
+    /// So goes a touch that the state machine feels through a component of its own object, whose tell no state
+    /// machine sends, on a layer that only this game's player is on (see <see cref="FeelsOnPlayerLayer"/>), as this
+    /// game's player touches the object: the lily pad of the clover woods that hides the chomper lands as a player
+    /// comes down on it, which only their body does, and in a game that follows the scene host's it waited for good
+    /// for the scene host's step, as its drift goes by where the players are, while its player stood on it unbitten.
+    /// </summary>
+    private bool FeltByLocalPlayer(Fsm fsm, FsmState toState, GameObject creature) {
+        var sender = Fsm.EventData?.SentByFsm;
+        if (sender != null && sender != fsm || fsm.LastTransition is not { } way || way.ToState != toState.Name ||
+            fsm.ActiveState is not { } from || HeroController.SilentInstance is not { } hero ||
+            (sender == fsm
+                ? !TouchedByLocalPlayer(fsm, from, way.EventName, hero)
+                : !FeelsOnPlayerLayer(from, way.EventName))) {
+            return false;
+        }
+
+        return OwnCreatures.FollowsSceneHost(creature) &&
+               (!toState.Actions.Any(action => FeelsTouch(action, out _) && FeelsLeaving(action)) ||
+                GoesOnAtOnce(toState)) &&
+               !Entity.Action.FsmReader.DealsWithThePlayerIn(toState) &&
+               StartsBossFight?.Invoke(fsm, from, way.EventName) != true &&
+               (sender == fsm || Entity.Catches.TouchesTheLocalPlayer(fsm.GameObject));
+    }
+
+    /// <summary>
+    /// Whether an action of a state that feels what touches the state machine's own object through a component of the
+    /// object, which no state machine sends the tell of (Collision2dEventLayer and the like, which name no object, see
+    /// <see cref="TouchObjectOf"/>), can send an event as something on the layer of the player's body or of their hit
+    /// box comes into it, or stays in it: no one but this game's player is on either, as the figures of the others are
+    /// on none (see <see cref="FeltByLocalPlayer"/>). Another such action of the state may send the same event for
+    /// something else, as the lily pad lands as well when a creature comes down on it, so whether this game's player
+    /// touches the object now is asked too.
+    /// </summary>
+    private static bool FeelsOnPlayerLayer(FsmState from, string eventName) {
+        foreach (var action in from.Actions) {
+            if (FeelsTouch(action, out _) && !FeelsLeaving(action) && TouchObjectOf(action) == null &&
+                TouchLayerOf(action) is (int) GlobalEnums.PhysLayers.PLAYER or (int) GlobalEnums.PhysLayers.HERO_BOX &&
+                Sends(action, eventName)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// The layer on which an action that feels what touches it feels it, or null for one that feels it on any (see
+    /// <see cref="FeelsOnPlayerLayer"/>).
+    /// </summary>
+    private static int? TouchLayerOf(FsmStateAction action) {
+        var type = action.GetType();
+        if (!TouchLayerFields.TryGetValue(type, out var layerField)) {
+            layerField = type.GetField("collideLayer", BindingFlags.Instance | BindingFlags.Public);
+            TouchLayerFields[type] = layerField;
+        }
+
+        return layerField?.GetValue(action) is FsmInt { IsNone: false } layer ? layer.Value : null;
+    }
+
+    /// <summary>
+    /// Whether a state goes on at once as it starts by a test of its own value (BoolTest), as the value is now: the
+    /// lily pad that hides the chomper goes on into its snap as a player lands on it, where an ordinary one waits on it
+    /// until they leave (see <see cref="FeltByLocalPlayer"/>).
+    /// </summary>
+    private static bool GoesOnAtOnce(FsmState state) {
+        foreach (var action in state.Actions) {
+            if (action is HutongGames.PlayMaker.Actions.BoolTest { Enabled: true, everyFrame: false } test &&
+                (test.boolVariable.Value ? test.isTrue : test.isFalse) is { } sent &&
+                state.Transitions.Any(way => way.EventName == sent.Name)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Whether an action of a state that feels what touches the state machine's own object, and can send an event,
+    /// felt this game's player come into it, they or a strike of theirs: each by what the state machine keeps of what
+    /// touched it last, by a trigger or by a collision as the action feels it (see <see cref="FeltByLocalPlayer"/>).
+    /// Not one that feels what touches another object, which hears of it through a component of that object, whose
+    /// tell no state machine sends (review of fab59c0).
+    /// </summary>
+    private static bool TouchedByLocalPlayer(Fsm fsm, FsmState from, string eventName, HeroController hero) {
+        foreach (var action in from.Actions) {
+            if (!FeelsTouch(action, out var trigger) || !FeelsOnOwner(action) || FeelsLeaving(action) ||
+                !Sends(action, eventName)) {
+                continue;
+            }
+
+            var toucher = trigger ? fsm.TriggerCollider2D : fsm.Collision2DInfo?.collider;
+            if (toucher != null &&
+                (toucher.transform.IsChildOf(hero.transform) || Entity.Catches.IsStrikeOfTheLocalPlayer(toucher))) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Whether an action that is on feels what touches it, by a trigger or by a collision, and by which (see
+    /// <see cref="FeltByLocalPlayer"/>).
+    /// </summary>
+    private static bool FeelsTouch(FsmStateAction action, out bool trigger) {
+        var kind = action.GetType().Name;
+        trigger = kind.StartsWith("Trigger", StringComparison.Ordinal);
+        return action.Enabled && (trigger || kind.StartsWith("Collision", StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// Whether an action that feels what touches it feels it on the state machine's own object, which tells the state
+    /// machine itself of the touch (see <see cref="TouchedByLocalPlayer"/>): one whose object is its owner. One without
+    /// a field for its object hears of it through a component that it puts on the object.
+    /// </summary>
+    private static bool FeelsOnOwner(FsmStateAction action) {
+        return TouchObjectOf(action) is { OwnerOption: OwnerDefaultOption.UseOwner };
+    }
+
+    /// <summary>
+    /// The object on which an action that feels what touches it feels it, as the action names it, or null for one
+    /// without a field for it (see <see cref="FeelsOnOwner"/>).
+    /// </summary>
+    private static FsmOwnerDefault? TouchObjectOf(FsmStateAction action) {
+        var type = action.GetType();
+        if (!TouchObjectFields.TryGetValue(type, out var objectField)) {
+            objectField = type.GetField("gameObject", BindingFlags.Instance | BindingFlags.Public);
+            TouchObjectFields[type] = objectField;
+        }
+
+        return objectField?.GetValue(action) as FsmOwnerDefault;
+    }
+
+    /// <summary>
+    /// Whether an action that feels what touches it feels a thing leave, rather than come in or stay (see
+    /// <see cref="FeltByLocalPlayer"/>).
+    /// </summary>
+    private static bool FeelsLeaving(FsmStateAction action) {
+        var type = action.GetType();
+        if (!TouchKindFields.TryGetValue(type, out var kindField)) {
+            kindField = type.GetField("trigger", BindingFlags.Instance | BindingFlags.Public) ??
+                        type.GetField("collision", BindingFlags.Instance | BindingFlags.Public);
+            TouchKindFields[type] = kindField;
+        }
+
+        return kindField?.GetValue(action)?.ToString()?.Contains("Exit") == true;
+    }
+
+    /// <summary>
+    /// Whether an action can send an event by its name (see <see cref="FeltByLocalPlayer"/>).
+    /// </summary>
+    private static bool Sends(FsmStateAction action, string eventName) {
+        foreach (var field in EventFieldsOf(action.GetType())) {
+            if (field.GetValue(action) is FsmEvent sent && sent.Name == eventName) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Whether what tells a state machine to go on now is a state machine of this game's player, like their harpoon, or
+    /// one that each game runs by itself for its own player (see OwnCreatures.RunsInEachGame), whose tell is of this
+    /// player and comes from no other game.
+    /// </summary>
+    private static bool ToldByLocalPlayer() {
+        return Fsm.EventData?.SentByFsm is { } teller &&
+               (CoopHits.IsLocalPlayers(teller) ||
+                teller.FsmComponent is { } machine && OwnCreatures.RunsInEachGame(machine));
+    }
+
+    /// <summary>
+    /// Tells the scene host's game that something outside a creature that every game runs by itself told a state
+    /// machine of it here to go on, from the state it was in, by the event (see <see cref="TakeOwnTell"/>).
+    /// </summary>
+    private void TellOwnTell(PlayMakerFSM machine, FsmState toState) {
+        var creature = machine.gameObject;
+        var fsm = machine.Fsm;
+        var teller = Fsm.EventData?.SentByFsm;
+
+        // A touch of this game's player that the state machine feels itself, or through a component of its own
+        // object, whose tell no state machine sends, sets nothing on it from outside (see FeltByLocalPlayer)
+        var felt = teller == null || teller == fsm;
+        SharedDice.RollByName(creature, OwnCreatures.RollName(creature));
+        var word = OwnCreatureUpdate(
+            machine,
+            new OwnStep(
+                fsm.ActiveStateName, SharedDice.RollCounts(creature), creature.transform.position,
+                creature.transform.localScale.x
+            ),
+            teller != null && !felt ? ToldValues.SetBy(teller, creature, machine) : null
+        );
+        word.PartCount = OwnTellPart;
+        word.Key = felt ? FeltTellKey : ToldByLocalPlayer() ? PlayersTellKey : 0UL;
+        word.Names = [fsm.LastTransition!.EventName, toState.Name];
+        var by = felt
+            ? "is set off by this game's player"
+            : $"is told by '{teller?.Name}' of '{(teller?.GameObject != null ? teller.GameObject.name : "?")}'";
+        Logger.Info(
+            $"[Own creatures] '{word.ObjectPath}' {by} to go from '{word.StateName}' to '{toState.Name}' of " +
+            $"'{word.FsmName}' by '{word.Names[0]}', and goes at once, as the scene host's game is told"
+        );
+        if (word.Key == PlayersTellKey) {
+            // The move of this game's player's thing, which this game leads where it goes by what they have, and
+            // whose checks of what they have on find in every game what they find here (see CoopSave.OwnToolChecks)
+            word.Sequence = LeadsMoveByWhatPlayerHas(machine, toState);
+            word.Names.AddRange(ToolChecksOf(fsm, toState));
+        }
+
+        SendToRoomMembers(word);
+    }
+
+    /// <summary>
+    /// Has a state machine of a creature that every game runs by itself, in a game that follows the scene host's, lead
+    /// the move that a state machine that each game runs by itself for its own player told it into, where the move
+    /// goes by what that player has (see ChoosesByWhatPlayerHas), telling every step of it (see CoopSave.OwnLedMoves):
+    /// the shaman of the swamp swallows a bomb into the burst of poison where the player who threw it has the pouch
+    /// on, and the scene host's game, told of the swallow, looked at whether its own player had it (USER 11-26 "肯定得
+    /// 改吧！"). The number of the move, which the word of the tell carries, or 0 for a move that goes by nothing of
+    /// the player's, whose way on stays the scene host's.
+    /// </summary>
+    private ulong LeadsMoveByWhatPlayerHas(PlayMakerFSM machine, FsmState toState) {
+        var fsm = machine.Fsm;
+        if (_ownLeaps.ContainsKey(fsm)) {
+            return 0;
+        }
+
+        var states = MoveOf(fsm, toState);
+        if (!states.Any(ChoosesByWhatPlayerHas)) {
+            return 0;
+        }
+
+        var leap = new OwnLeap(OwnCreatures.PlaceOf(machine.gameObject), false, "move by what the local player has") {
+            Catch = states,
+            Led = true,
+            Move = ++_grabsLed
+        };
+        _ownLeaps[fsm] = leap;
+        Logger.Info(
+            $"[Own creatures] '{leap.Place}' goes into '{toState.Name}' of '{fsm.Name}', a move that goes by what " +
+            $"the local player has, which it plays here by itself to its end, leading it as move {leap.Move}"
+        );
+        return leap.Move;
+    }
+
+    /// <summary>
+    /// Whether the scene host's game took a tell from outside a creature that every game runs by itself already, of the
+    /// same event to the same state machine a moment before: where it comes at the word of a game that follows it, by
+    /// itself or at the word of another game, and where it comes by itself, at such a word. A tell that every game has
+    /// comes both ways, and from each game. A tell taken now is noted.
+    /// </summary>
+    private bool TellTakenAlready(Fsm fsm, string by, bool worded) {
+        var now = Time.unscaledTime;
+        if (_tellsTaken.TryGetValue(fsm, out var taken) && taken.Event == by && (worded || taken.Worded) &&
+            now - taken.At < OwnTellWindow) {
+            return true;
+        }
+
+        _tellsTaken[fsm] = (by, now, worded);
+        return false;
+    }
+
+    /// <summary>
+    /// Whether a game that follows the scene host's took a step of that game's that an event took it to a moment before
+    /// something outside the creature tells it the same here, like a trapdoor that lets it out a moment later than the
+    /// scene host's: that tell is the step, which plays once. Told once more, the creature that had come out began to
+    /// come out again, from in the middle of its first moves, and the scene host's game was told so (the user's log of
+    /// 11-29, 20:12:44.879). The step is taken for one tell alone.
+    /// </summary>
+    private bool ToldAsThereAlready(Fsm fsm, string by) {
+        return _tellsTaken.Remove(fsm, out var taken) && taken.Event == by && taken.Worded &&
+               Time.unscaledTime - taken.At < OwnTellWindow;
+    }
+
+    /// <summary>
+    /// Takes the word of a game that follows the scene host's that something outside a creature that every game runs by
+    /// itself told it to go on there (see <see cref="TellOwnTell"/>): in the scene host's game, the creature is turned
+    /// and goes as it was there as it was told, put where it was there if it is far from there, with what told it set
+    /// on it there (see PutAtSceneHostsStep), and is told the same, as if what told it there told it here now, and goes
+    /// on as the game has it, which every other game takes as a step of the scene host's: what that game's player did,
+    /// it answers at them. Not where it took the same tell a moment before, but for one of that game's player (see
+    /// <see cref="ToldByLocalPlayer"/>), or a touch that the state machine felt there, which are of that game's player
+    /// alone: two players who came into the dormant creature one after the other, the second one's touch went nowhere
+    /// (review of fab59c0). Nor where it holds a player or plays a move that another player's game leads, which goes on
+    /// to its end.
+    /// </summary>
+    private void TakeOwnTell(ClientPlayerData player, GameObject creature, CoopSaveUpdate update) {
+        var place = update.ObjectPath;
+        var (by, into) = (update.Names[0], update.Names[1]);
+        var told = $"'{place}' was told in {player.Username}'s game to go from '{update.StateName}' to '{into}' of " +
+                   $"'{update.FsmName}' by '{by}'";
+
+        // What the checks of what that player has on in the move find, which they find in every game through it (see
+        // CoopSave.OwnToolChecks), where it is the scene host's step that takes it there too
+        NoteToolChecks(creature, update, into, 2);
+        if (IsSceneHost?.Invoke() != true) {
+            Logger.Info($"[Own creatures] {told}, which comes here with the scene host's step");
+            return;
+        }
+
+        if (MachineKeys.FindOn(creature, update.FsmName)?.Fsm is not { } fsm) {
+            return;
+        }
+
+        if (OwnCreatures.RunsInEachGame(fsm.FsmComponent)) {
+            Logger.Info($"[Own creatures] {told}, which each game runs by itself for its own player here");
+            return;
+        }
+
+        // The move that it goes into, which goes by what that player has, their game leads (see
+        // LeadsMoveByWhatPlayerHas)
+        var move = update.Key == PlayersTellKey ? update.Sequence : 0UL;
+
+        // One that comes as the creature here holds a player, or plays a move that another player's game leads, goes
+        // nowhere, as a catch over a catch that it plays already does (see TakeOwnCatch): the move goes on here to its
+        // end. The shaman of the swamp, holding the scene host's player, would have gone to swallow the bomb of another
+        // player, whose game had it swallow that as it still sucked there, and never come to spit the player out; and
+        // a move of a third player's, set off there as it was in the other's here, would have taken the place of that
+        // one (review of d9dee93)
+        if (_ledMoves.ContainsKey(fsm) || HoldsAPlayer(creature)) {
+            Logger.Info($"[Own creatures] {told}, and is in '{fsm.ActiveStateName}' here, in a move that goes on");
+            if (move > 0) {
+                MeetLedMove(fsm, player.Id, move);
+            }
+
+            return;
+        }
+
+        if (update.Key == 0 && TellTakenAlready(fsm, by, true)) {
+            Logger.Info($"[Own creatures] {told}, which it was told here too a moment before");
+            return;
+        }
+
+        var way = fsm.ActiveState?.Transitions.FirstOrDefault(each => each.EventName == by) ??
+                  fsm.GlobalTransitions.FirstOrDefault(each => each.EventName == by);
+        if (way == null) {
+            Logger.Info($"[Own creatures] {told}, and is in '{fsm.ActiveStateName}' here, which that takes nowhere");
+            if (move > 0) {
+                MeetLedMove(fsm, player.Id, move);
+            }
+
+            return;
+        }
+
+        var away = Vector2.Distance(creature.transform.position, new Vector2(update.Values[0], update.Values[1]));
+        var stays = move == 0 && StaysNear(creature, update);
+        Logger.Info(
+            $"[Own creatures] {told}, and is told the same here, from '{fsm.ActiveStateName}' into '{way.ToState}', " +
+            $"where it {(stays || !MovesAt(fsm, update) ? "is here" : "was there")}, {away:F1} away" +
+            (move > 0 ? $", move {move}, which goes on as their game leads" : "")
+        );
+        PutAtSceneHostsStep(fsm, update, stays);
+        if (move > 0) {
+            FollowLedMove(
+                fsm, MoveOf(fsm, way.ToFsmState ?? fsm.GetState(way.ToState)), null,
+                player.Id, move
+            );
+        }
+
+        using (var reader = new BinaryReader(new MemoryStream(update.Bytes))) {
+            _toldOnWord = ToldValues.Read(reader).Names;
+        }
+
+        // It turns to whom it goes after there where that game had them, as at a blow (see SeeTargetAsTold), as every
+        // other game then does from here
+        SeeTargetAsTold(fsm, update);
+        try {
+            if (update.Key == PlayersTellKey && player.PlayerObject is { } figure) {
+                GamePatcher.AnswerWound(creature, figure, () => fsm.Event(way.FsmEvent));
+            } else {
+                fsm.Event(way.FsmEvent);
+            }
+        } finally {
+            _toldOnWord = null;
+            OwnCreatures.SeeTargetHere();
+        }
+
+        if (move > 0) {
+            MeetLedMove(fsm, player.Id, move);
+        }
+    }
+}

@@ -1,0 +1,477 @@
+using UnityEngine;
+
+namespace SSMP.Game.Client;
+
+/// <summary>
+/// TEMPORARY debug: the fights that /1 and /2 take the players to (see BossRoomCoop.DebugCommands), found in the
+/// game's rooms by local/scripts/fight_places1129.py of the tools: every encounter (BattleScene), every boss room (the
+/// outermost object named as a boss scene, with what its objects test or mark of the save) and every creature of a
+/// room that marks as it dies that it was beaten, with the switches of the save that they mark as met or won, the door
+/// nearest to them, and where an encounter starts or the camera of a boss room holds, or its own trigger that starts
+/// it. After those, by room, the bosses that show their title as they start in a room of no other fight of the lists,
+/// and the boss of Abyss_Cocoon, whose title is of its own (USER 11-29 "哟，这也能漏，不会还有第二个这样的房间吧，加吧"), so
+/// that the numbers that the lists had keep their fights. A boss room that is a part of the fight of another, of the
+/// same room and the rooms loaded into it, is left out, and the last of the list takes its number (USER 11-29
+/// "38重复了"): the golem's camera and its rest, and the hatch of the conductor of the ward with the husks it calls. So
+/// are two encounters of the game that nobody can fight: one that nothing switches on (Dust_03), and one whose four
+/// waves hold no creature (Under_07c). What keeps a fight from its place in a save that went past it, and how it
+/// starts, was read room by room for those that were not fought on 11-29 (USER 11-30 "昨天的log我们没打成的你都改过了吗？").
+/// </summary>
+internal partial class BossRoomCoop {
+    /// <summary>
+    /// Where the player is put at a fight.
+    /// </summary>
+    private enum DebugPlace {
+        /// <summary>
+        /// On the ground under the point of the fight, in the range that starts it.
+        /// </summary>
+        Point,
+
+        /// <summary>
+        /// Beside the one creature that the fight is of, where it is in the room (see PlaceBeside).
+        /// </summary>
+        Beside,
+
+        /// <summary>
+        /// Where the door lets them in, which starts the fight.
+        /// </summary>
+        Door
+    }
+
+    /// <summary>
+    /// A fight to go to: the scene to load and the door of it to come in through, the room that holds the fight (the
+    /// scene itself or one that it loads into itself), the path of its object there (the encounter, the outermost
+    /// object of the boss's room, or the creature), the switches of the save that it goes by, which are set to false
+    /// as it is to be met and won anew, and to true with a '+' before them, as it is met for the first time, or as
+    /// another one is fought before it, where the player is put, and the point over the ground there. And where a
+    /// state machine of the room chooses what of it there is, the one that is to choose the fight, and where a hatch of
+    /// the scene around the fight's room is shut until the fight is won, that hatch, whose save is to hold it as shut
+    /// too (USER 11-30 "还有失敷怨魂也没关门").
+    /// </summary>
+    private sealed record DebugFight(
+        string Scene,
+        string Gate,
+        string Room,
+        string Path,
+        string[] Records,
+        DebugPlace Place,
+        Vector2 StandOver,
+        DebugDirector? Director = null,
+        string? Hatch = null
+    );
+
+    /// <summary>
+    /// A state machine of a room that chooses by the save, the wishes or the door what of the room there is (see
+    /// DirectDebugRoom): the path of its object, its name, the state that chooses, and the state that it goes on to
+    /// from there for the fight.
+    /// </summary>
+    private sealed record DebugDirector(string Path, string Fsm, string State, string To);
+
+    private static readonly DebugFight[] DebugBosses = [
+        new(
+            "Bone_01", "top2 extra", "Bone_01", "Rock Roller Scene/Rock Roller", ["rockRollerDefeated_bone01"],
+            DebugPlace.Point, new Vector2(92.4f, 67.6f)
+        ),
+        new(
+            "Slab_10b", "left1", "Slab_10b", "Boss Scene", ["encounteredFirstWeaver"], DebugPlace.Point,
+            new Vector2(42.0f, 12.0f), new("Shrine First Weaver", "Inspection", "Init", "Idle")
+        ),
+        new(
+            "Bonegrave", "door1", "Bonegrave", "Pilgrim Groups/Rosary Pilgrim Scene/Rosary Pilgrim",
+            ["bonegraveRosaryPilgrimDefeated"], DebugPlace.Beside, new Vector2(219.4f, 7.9f),
+            new("Pilgrim Groups", "Control", "Init", "Rosary Pilgrim")
+        ),
+        new(
+            "Ward_02", "bot1", "Ward_02_boss", "Boss Scene", ["wardBossDefeated", "wardBossEncountered",
+            "wardBossHatchOpened"], DebugPlace.Point, new Vector2(50.2f, 8.7f), null,
+            "Boss Scene Parent/Pipe_Vent_Hatch"
+        ),
+        new(
+            "Bone_15", "bot1", "Bone_15", "Boss Scene", ["nuuEncountered_skullKing", "skullKingDefeated",
+            "skullKingDefeatedBlackThreaded", "skullKingAwake", "skullKingWillInvade", "skullKingInvaded"],
+            DebugPlace.Point, new Vector2(99.6f, 15.6f)
+        ),
+        new(
+            "Song_Tower_01", "door_cutsceneEndLaceTower", "Song_Tower_01", "Boss Scene", ["defeatedLaceTower",
+            "+encounteredLaceTower", "laceTowerDoorOpened"], DebugPlace.Door, new Vector2(54.0f, 104.8f)
+        ),
+        new(
+            "Clover_19", "left1", "Clover_19", "Boss Scene", ["defeatedWhiteCloverstag", "encounteredWhiteCloverstag"],
+            DebugPlace.Point, new Vector2(37.0f, 16.1f)
+        ),
+        new(
+            "Crawl_04", "left1", "Crawl_04", "Roof Crab", ["roofCrabDefeated"], DebugPlace.Beside,
+            new Vector2(90.7f, 14.9f)
+        ),
+        new(
+            "Bone_East_18b", "top1", "Bone_East_18b", "Boss Scene", ["defeatedAntTrapper", "+encounteredAntTrapper"],
+            DebugPlace.Point, new Vector2(170.2f, 10.8f)
+        ),
+        new(
+            "Shellwood_22", "right1", "Shellwood_22", "Boss Scene", ["defeatedSeth", "encounteredSeth"],
+            DebugPlace.Point, new Vector2(136.4f, 6.5f)
+        ),
+        new(
+            "Coral_11", "left1", "Coral_11", "Black Thread States Thread Only Variant/Normal World/Boss Scene",
+            ["+defeatedCoralDrillerSolo", "defeatedCoralDrillers", "encounteredCoralDrillers",
+            "nuuEncountered_coralDrillers"], DebugPlace.Point, new Vector2(57.8f, 25.5f)
+        ),
+        new(
+            "Shellgrave", "bot1", "Shellgrave", "Event Control/Rosary Pilgrim Scene/Rosary Pilgrim",
+            ["defeatedShellwoodRosaryPilgrim"], DebugPlace.Beside, new Vector2(59.7f, 10.5f),
+            new("Event Control", "Control", "Plinney?", "Rosary Pilgrim")
+        ),
+        new(
+            "Greymoor_08", "left2", "Greymoor_08_boss", "Vampire Gnat Scene/Vampire Gnat", ["defeatedVampireGnatBoss"],
+            DebugPlace.Point, new Vector2(33.0f, 10.0f)
+        ),
+        new(
+            "Coral_Judge_Arena", "right1", "Coral_Judge_Arena", "Boss Scene", ["defeatedLastJudge",
+            "+encounteredLastJudge"], DebugPlace.Point, new Vector2(52.0f, 36.0f)
+        ),
+        new(
+            "Bone_04", "bot2", "Bone_04", "Rock Roller Scene/Rock Roller", ["rockRollerDefeated_bone06"],
+            DebugPlace.Point, new Vector2(170.7f, 14.9f)
+        ),
+        new(
+            "Library_13", "right2", "Library_13", "Grand Stage Scene/Boss Scene TormentedTrobbio",
+            ["defeatedTormentedTrobbio", "defeatedTrobbio", "encounteredTormentedTrobbio", "encounteredTrobbio"],
+            DebugPlace.Point, new Vector2(74.0f, 17.2f),
+            new("Grand Stage Scene", "Control", "Act Check", "Trobbio Ready 2")
+        ),
+        new(
+            "Belltown_08", "right1", "Belltown_08", "Boss Scene", ["defeatedWispPyreEffigy"], DebugPlace.Point,
+            new Vector2(55.5f, 14.6f)
+        ),
+        new(
+            "Bone_East_08", "right1", "Bone_East_08_boss_beastfly", "Boss Scene Beastfly",
+            ["defeatedBoneFlyerGiantGolemScene", "encounteredSongGolem"], DebugPlace.Point, new Vector2(83.2f, 17.8f)
+        ),
+        new(
+            "Shellwood_11b_Memory", "door_wakeInMemory", "Shellwood_11b_Memory", "Boss Scene", ["defeatedFlowerQueen",
+            "encounteredFlowerQueen"], DebugPlace.Point, new Vector2(18.5f, 113.7f)
+        ),
+        new(
+            "Coral_29", "left1", "Coral_29", "Boss Scene", ["defeatedZapCoreEnemy", "nuuEncountered_zapNest"],
+            DebugPlace.Point, new Vector2(171.5f, 26.4f)
+        ),
+        new(
+            "Belltown_Shrine", "right1", "Belltown_Shrine",
+            "Black Thread States Thread Only Variant/Normal World/Boss Scene", ["encounteredSpinner",
+            "spinnerDefeated"], DebugPlace.Point, new Vector2(53.7f, 13.2f)
+        ),
+        new(
+            "Clover_10", "left1", "Clover_10", "Boss Scene", ["encounteredCloverDancers"], DebugPlace.Point,
+            new Vector2(85.8f, 46.0f)
+        ),
+        new(
+            "Organ_01", "left1", "Organ_01", "Boss Scene", ["defeatedPhantom"], DebugPlace.Point,
+            new Vector2(84.4f, 112.9f)
+        ),
+        new(
+            "Ant_19", "left1", "Ant_19", "Boss Control/Boss Scene", ["defeatedBoneFlyerGiant"], DebugPlace.Point,
+            new Vector2(54.1f, 40.1f)
+        ),
+        new(
+            "Library_13", "right2", "Library_13", "Grand Stage Scene/Boss Scene Trobbio", ["defeatedTormentedTrobbio",
+            "defeatedTrobbio", "encounteredTormentedTrobbio", "encounteredTrobbio"], DebugPlace.Point,
+            new Vector2(74.0f, 17.2f), new("Grand Stage Scene", "Control", "Act Check", "Act 2")
+        ),
+        new(
+            "Bone_East_12", "bot1", "Bone_East_12", "Boss Scene", ["defeatedLace1", "encounteredLace1",
+            "encounteredLace1Grotto"], DebugPlace.Point, new Vector2(94.0f, 15.8f)
+        ),
+        new(
+            "Song_27", "right1", "Song_27", "Song Knight Control/Song Knight Present/Song Knight BattleEncounter",
+            ["encounteredSongChevalierBoss", "songChevalierEncounterCooldown"], DebugPlace.Beside,
+            new Vector2(161.2f, 5.2f)
+        ),
+        new(
+            "Memory_Coral_Tower", "door_wakeInMemory", "Memory_Coral_Tower", "Boss Scene", ["defeatedCoralKing",
+            "encounteredCoralKing"], DebugPlace.Point, new Vector2(50.6f, 558.2f)
+        ),
+        new(
+            "Song_25", "right1", "Song_25", "Song Knight Control/Song Knight Present/Song Knight BattleEncounter",
+            ["encounteredSongChevalierBoss", "songChevalierEncounterCooldown"], DebugPlace.Beside,
+            new Vector2(176.7f, 7.4f)
+        ),
+        new(
+            "Hang_17b", "left1", "Hang_17b", "Boss Scene - To Additive Load", ["defeatedSongChevalierBoss",
+            "encounteredSongChevalierBoss", "songChevalierEncounterCooldown"], DebugPlace.Point,
+            new Vector2(40.4f, 11.0f)
+        ),
+        new(
+            "Bone_07", "right1", "Bone_07", "Rock Roller Scene/Rock Roller", ["rockRollerDefeated_bone07"],
+            DebugPlace.Point, new Vector2(67.2f, 24.9f)
+        ),
+        new(
+            "Bone_East_25", "door1", "Bone_East_25", "Battle Scene/Wave 1/Bone Hunter Throw",
+            ["defeatedGuardBoneEast25"], DebugPlace.Beside, new Vector2(137.6f, 9.8f)
+        ),
+        new(
+            "Bone_05", "bot1", "Bone_05_boss", "Boss Scene", ["defeatedBellBeast", "encounteredBellBeast"],
+            DebugPlace.Point, new Vector2(85.4f, 6.8f)
+        ),
+        new(
+            "Cog_07", "left1", "Cog_07", "Black Thread States/Normal World/Repairable Scene/Song Automaton Ball (1)",
+            ["cog7_automaton_defeated", "cog7_automatonDestroyed", "cog7_automatonRepairing"], DebugPlace.Beside,
+            new Vector2(27.6f, 55.7f)
+        ),
+        new(
+            "Greymoor_05", "left1", "Greymoor_05_boss", "Vampire Gnat Boss Scene/Vampire Gnat",
+            ["defeatedVampireGnatBoss"], DebugPlace.Point, new Vector2(50.8f, 10.9f)
+        ),
+        new(
+            "Shellwood_18", "left1", "Shellwood_18", "Boss Scene Parent", ["defeatedSplinterQueen",
+            "encounteredSplinterQueen", "nuuEncountered_splinterQueen"], DebugPlace.Point, new Vector2(43.8f, 12.6f)
+        ),
+        new(
+            "Bone_06", "bot1", "Bone_06", "Rock Roller Scene/Rock Roller", ["rockRollerDefeated_bone06"],
+            DebugPlace.Point, new Vector2(71.2f, 35.6f)
+        ),
+        new(
+            "Bone_East_08", "right1", "Bone_East_08_boss_golem", "Boss Scene", ["defeatedSongGolem",
+            "encounteredSongGolem"], DebugPlace.Point, new Vector2(81.3f, 12.3f)
+        ),
+        new(
+            "Dock_09", "left1", "Dock_09", "Boss Scene", ["defeatedDockForemen", "encounteredDockForemen"],
+            DebugPlace.Point, new Vector2(32.2f, 16.4f)
+        ),
+        new(
+            "Cog_Dancers", "bot1", "Cog_Dancers", "Boss Scene", ["defeatedCogworkDancers", "encounteredCogworkDancers"],
+            DebugPlace.Point, new Vector2(39.9f, 10.8f)
+        ),
+        new(
+            "Bellway_Centipede_Arena", "top1", "Bellway_Centipede_Arena", "Boss Scene", [], DebugPlace.Point,
+            new Vector2(95.9f, 14.2f)
+        ),
+        new(
+            "Coral_33", "right1", "Coral_33",
+            "Black Thread States/Black Thread World/Garmond Scenes/Garmond Black Threaded Scene/Garmond Black Threaded Fighter",
+            ["garmondBlackThreadDefeated"], DebugPlace.Beside, new Vector2(23.7f, 62.0f)
+        ),
+        new(
+            "Bonetown", "right2", "Bonetown_boss", "Boss Scene", ["skullKingKilled", "+skullKingInvaded"],
+            DebugPlace.Point, new Vector2(272.0f, 12.0f)
+        ),
+        new(
+            "Cradle_03", "left2", "Cradle_03", "Boss Scene", ["encounteredSilk"], DebugPlace.Point,
+            new Vector2(40.3f, 139.7f)
+        ),
+        new(
+            "Song_02", "left2", "Song_02",
+            "Black Thread States/Black Thread World/Song Knight Control/Song Knight Present/Song Knight BattleEncounter",
+            ["encounteredSongChevalierBoss", "garmondEncounterCooldown", "songChevalierEncounterCooldown"],
+            DebugPlace.Beside, new Vector2(52.2f, 16.3f)
+        ),
+        new(
+            "Abyss_Cocoon", "door_entry", "Abyss_Cocoon", "Boss Control", ["EncounteredLostLace"], DebugPlace.Door,
+            new Vector2(31.7f, 11.6f)
+        ),
+        new(
+            "Coral_39", "right1", "Coral_39", "Coral Warrior Grey", ["defeatedGreyWarrior", "+wokeGreyWarrior"],
+            DebugPlace.Beside, new Vector2(126.1f, 7.6f)
+        ),
+        new(
+            "Crawl_10", "right1", "Crawl_10", "Area_States/Infected/Blue Assistant", ["BlueAssistantEnemyEncountered"],
+            DebugPlace.Beside, new Vector2(16.8f, 8.0f)
+        ),
+        new(
+            "Hang_07", "bot1", "Hang_07", "Song Reed Scene/Chevalier/Song Knight", ["defeatedSongChevalierBoss",
+            "encounteredSongChevalierBoss", "songChevalierEncounterCooldown"], DebugPlace.Beside,
+            new Vector2(82.0f, 7.2f)
+        ),
+    ];
+
+    private static readonly DebugFight[] DebugEncounters = [
+        new(
+            "Slab_23", "right1", "Slab_23", "Battle Scene", ["visitedUpperSlab"], DebugPlace.Point,
+            new Vector2(98.2f, 14.9f)
+        ),
+        new(
+            "Memory_Coral_Tower", "door_wakeInMemory", "Memory_Coral_Tower", "Battle Scenes/Battle Scene Chamber 2", [],
+            DebugPlace.Point, new Vector2(53.7f, 288.1f)
+        ),
+        new("Greymoor_20c", "left1", "Greymoor_20c", "Battle Scene", [], DebugPlace.Point, new Vector2(37.4f, 36.9f)),
+        new(
+            "Under_07", "right2", "Under_07", "Battle Scene", ["under07_battleCompleted"], DebugPlace.Point,
+            new Vector2(42.2f, 6.2f)
+        ),
+        new(
+            "Hang_04", "left1", "Hang_04", "Black Thread States/Black Thread World/Battle Scene Act3", [],
+            DebugPlace.Point, new Vector2(20.8f, 8.7f)
+        ),
+        new("Dock_08", "left2", "Dock_08", "Battle Scene", [], DebugPlace.Point, new Vector2(29.2f, 28.5f)),
+        new(
+            "Ant_21", "right1", "Ant_21", "Battle Scene Control/Battle Scene Init", ["ant21_InitBattleCompleted"],
+            DebugPlace.Point, new Vector2(73.8f, 76.1f)
+        ),
+        new(
+            "Dust_11", "bot1", "Dust_11", "Steel Soul States/Regular/NPC Control/Act 3 Thread Cores/Battle Scene Act3",
+            ["silkFarmAbyssCoresCleared"], DebugPlace.Point, new Vector2(102.6f, 10.4f)
+        ),
+        new(
+            "Greymoor_04", "right2", "Greymoor_04", "Black Thread States Thread Only Variant/Normal World/Battle Scene",
+            ["greymoor_04_battleCompleted"], DebugPlace.Point, new Vector2(20.3f, 13.3f)
+        ),
+        new(
+            "Memory_Coral_Tower", "door_wakeInMemory", "Memory_Coral_Tower", "Battle Scenes/Battle Scene Chamber 3", [],
+            DebugPlace.Point, new Vector2(53.7f, 340.1f)
+        ),
+        new(
+            "Bone_18", "left1", "Bone_18", "Quest Scene/Final Encounter/Battle Scene", [], DebugPlace.Point,
+            new Vector2(38.4f, 24.6f)
+        ),
+        new(
+            "Clover_04b", "left2", "Clover_04b", "Battle Scene", ["aspid06_battleComplete"], DebugPlace.Point,
+            new Vector2(23.6f, 24.5f)
+        ),
+        new(
+            "Memory_Coral_Tower", "door_wakeInMemory", "Memory_Coral_Tower", "Battle Scenes/Battle Scene Chamber 1", [],
+            DebugPlace.Point, new Vector2(56.4f, 262.5f)
+        ),
+        new(
+            "Dust_11", "bot1", "Dust_11", "Steel Soul States/Regular/NPC Control/Battle Scene 1",
+            ["silkFarmBattle1_complete"], DebugPlace.Point, new Vector2(104.0f, 10.4f)
+        ),
+        new(
+            "Bone_Steel_Servant", "right1", "Bone_Steel_Servant", "Steel Servant Scene/Battle Scene", [],
+            DebugPlace.Point, new Vector2(28.3f, 10.5f)
+        ),
+        new(
+            "Library_02", "right2", "Library_02", "GameObject/Battle Scene Control/Battle Scene",
+            ["completedLibraryEntryBattle"], DebugPlace.Point, new Vector2(76.3f, 40.0f),
+            new("GameObject/Battle Scene Control", "Control", "Check", "First Battle")
+        ),
+        new(
+            "Library_02", "right2", "Library_02", "GameObject/Battle Scene Control/Battle Scene Acolyte",
+            ["completedLibraryAcolyteBattle"], DebugPlace.Point, new Vector2(77.2f, 39.5f),
+            new("GameObject/Battle Scene Control", "Control", "Check", "Second Battle")
+        ),
+        new("Under_18", "top2", "Under_18", "Battle Scene", [], DebugPlace.Point, new Vector2(118.0f, 42.5f)),
+        new(
+            "Shellgrave", "bot1", "Shellgrave", "Event Control/Plinney Rescue Scene/Battle Scene", ["savedPlinney"],
+            DebugPlace.Point, new Vector2(60.8f, 13.8f), new("Event Control", "Control", "Plinney?", "Plinney")
+        ),
+        new(
+            "Song_04", "bot1", "Song_04", "Black Thread States/Normal World/Scene States/Battle Scene",
+            ["song_04_battleCompleted"], DebugPlace.Point, new Vector2(53.8f, 10.9f)
+        ),
+        new(
+            "Slab_16", "door1", "Slab_16", "Event Control/Battle Cloakless Scene", ["slab_cloak_battle_completed"],
+            DebugPlace.Point, new Vector2(25.4f, 33.0f), new("Event Control", "Control", "Idle", "Battle Cloakless")
+        ),
+        new(
+            "Ant_21", "right1", "Ant_21", "Battle Scene Control/Battle Scene Extra", [], DebugPlace.Point,
+            new Vector2(73.8f, 76.1f)
+        ),
+        new("Weave_03", "right1", "Weave_03", "Boss Scene", [], DebugPlace.Point, new Vector2(8.6f, 19.6f)),
+        new(
+            "Memory_Ant_Queen", "door_wakeInMemory", "Memory_Ant_Queen", "Boss Scene/Battle Scene", [],
+            DebugPlace.Point, new Vector2(147.9f, 20.9f)
+        ),
+        new(
+            "Bone_18", "left1", "Bone_18", "Black Thread States/Black Thread World/Battle Scene", [], DebugPlace.Point,
+            new Vector2(38.4f, 24.6f)
+        ),
+        new(
+            "Ant_04_mid", "right1", "Ant_04_mid",
+            "Black Thread States Thread Only Variant/Black Thread World/Battle Scene Black Thread", [],
+            DebugPlace.Point, new Vector2(196.3f, 18.0f)
+        ),
+        new("Under_10", "right1", "Under_10", "Battle Scene", [], DebugPlace.Point, new Vector2(45.5f, 6.5f)),
+        new("Arborium_07", "top1", "Arborium_07", "Battle Scene", [], DebugPlace.Point, new Vector2(151.9f, 12.9f)),
+        new("Bone_01", "left2", "Bone_01", "Battle Scene", [], DebugPlace.Point, new Vector2(106.0f, 51.5f)),
+        new("Cog_05", "top1", "Cog_05", "Battle Scene", [], DebugPlace.Point, new Vector2(58.1f, 22.6f)),
+        new(
+            "Ant_04_mid", "right1", "Ant_04_mid", "Black Thread States Thread Only Variant/Normal World/Battle Scene",
+            ["ant04_battleCompleted"], DebugPlace.Point, new Vector2(195.3f, 18.0f)
+        ),
+        new(
+            "Dust_Chef", "bot1", "Dust_Chef", "Battle Parent/Battle Scene", ["defeatedRoachkeeperChef"],
+            DebugPlace.Point, new Vector2(52.1f, 37.9f)
+        ),
+        new(
+            "Slab_16b", "left1", "Slab_16b", "Broodmother Scene Control/Broodmother Scene/Battle Scene Broodmother",
+            ["defeatedBroodMother"], DebugPlace.Point, new Vector2(65.7f, 10.2f)
+        ),
+        new("Ant_02", "left1", "Ant_02", "Battle Scene", [], DebugPlace.Beside, new Vector2(55.4f, 6.8f)),
+        new("Dock_03c", "top1", "Dock_03c", "Battle Scene", [], DebugPlace.Point, new Vector2(48.6f, 42.2f)),
+        new(
+            "Cog_07", "left1", "Cog_07", "Battle Scene Test/Battle Scene", [], DebugPlace.Point,
+            new Vector2(28.5f, 80.2f)
+        ),
+        new(
+            "Bone_East_LavaChallenge", "left1", "Bone_East_LavaChallenge", "Battle Scene", ["completedLavaChallenge"],
+            DebugPlace.Point, new Vector2(14.5f, 8.0f)
+        ),
+        new(
+            "Shadow_28", "right1", "Shadow_28", "Rosary Thief Control/Flea Rescue Scene/Battle Scene", [],
+            DebugPlace.Point, new Vector2(30.5f, 24.7f)
+        ),
+        new("Ant_08", "top1", "Ant_08", "Battle Scene", [], DebugPlace.Point, new Vector2(45.0f, 27.0f)),
+        new("Room_Forge", "top1", "Room_Forge", "Battle Scene", [], DebugPlace.Point, new Vector2(74.2f, 15.2f)),
+        new(
+            "Shadow_18", "door1", "Shadow_18", "Battle Scene", ["DefeatedSwampShaman"], DebugPlace.Point,
+            new Vector2(61.0f, 17.6f)
+        ),
+        new(
+            "Ward_09", "left1", "Ward_09", "Sherma Rescue Scene/Activation Folder/Battle Scene", [], DebugPlace.Point,
+            new Vector2(56.0f, 8.0f)
+        ),
+        new(
+            "Room_CrowCourt_02", "top1", "Room_CrowCourt_02", "Battle Scene", ["defeatedCrowCourt"], DebugPlace.Point,
+            new Vector2(35.2f, 23.2f)
+        ),
+        new(
+            "Greymoor_04", "right2", "Greymoor_04",
+            "Black Thread States Thread Only Variant/Black Thread World/Black Thread Battle Scene", [],
+            DebugPlace.Door, new Vector2(20.5f, 9.6f)
+        ),
+        new(
+            "Slab_16", "door1", "Slab_16", "Event Control/Battle Cloaked Scene", ["slab_cloak_battle_completed"],
+            DebugPlace.Point, new Vector2(25.4f, 33.0f), new("Event Control", "Control", "Idle", "Battle Cloaked")
+        ),
+        new(
+            "Memory_Coral_Tower", "door_wakeInMemory", "Memory_Coral_Tower", "Battle Scenes/Battle Scene Chamber 4", [],
+            DebugPlace.Point, new Vector2(53.7f, 363.1f)
+        ),
+        new(
+            "Arborium_11", "right1", "Arborium_11", "Merchant Quest Parent/Quest Active/Battle Scene", [],
+            DebugPlace.Point, new Vector2(128.0f, 36.8f)
+        ),
+        new(
+            "Song_07", "right1", "Song_07", "City Merchant Scene/Scene/Battle Scene", [], DebugPlace.Point,
+            new Vector2(41.4f, 12.8f)
+        ),
+        new(
+            "Coral_27", "left1", "Coral_27", "Battle Scene", ["defeatedCoralDrillerSolo"], DebugPlace.Point,
+            new Vector2(16.3f, 33.8f)
+        ),
+        new(
+            "Chapel_Wanderer", "left1", "Chapel_Wanderer", "Battle Scene", [], DebugPlace.Point,
+            new Vector2(36.5f, 85.4f)
+        ),
+        new(
+            "Ant_05b", "bot1", "Ant_05b", "Black Thread States Thread Only Variant/Normal World/Battle Scene", [],
+            DebugPlace.Point, new Vector2(47.1f, 11.3f)
+        ),
+        new("Shellwood_01b", "right2", "Shellwood_01b", "Battle Scene", [], DebugPlace.Point, new Vector2(30.7f, 5.4f)),
+        new(
+            "Tut_03", "top1", "Tut_03", "Black Thread States/Normal World/Battle Scene", [], DebugPlace.Point,
+            new Vector2(51.0f, 20.0f)
+        ),
+        new(
+            "Room_CrowCourt", "left1", "Room_CrowCourt", "Battle Scene", [], DebugPlace.Point, new Vector2(23.8f, 52.0f)
+        ),
+        new("Bone_East_25", "door1", "Bone_East_25", "Battle Scene", [], DebugPlace.Point, new Vector2(137.6f, 9.8f)),
+        new(
+            "Cog_10_Destroyed", "bot1", "Cog_10_Destroyed", "Battle Scene", ["completedCog10_abyssBattle"],
+            DebugPlace.Point, new Vector2(12.3f, 77.4f)
+        ),
+        new(
+            "Hang_04", "left1", "Hang_04_boss", "Battle Scene", ["hang04Battle"], DebugPlace.Point,
+            new Vector2(33.7f, 5.2f)
+        ),
+    ];
+}

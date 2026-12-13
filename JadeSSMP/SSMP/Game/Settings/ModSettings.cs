@@ -1,0 +1,261 @@
+using System.Collections.Generic;
+using System.IO;
+using Newtonsoft.Json;
+using SSMP.Api.Client;
+using SSMP.Serialization;
+using SSMP.Ui.Menu;
+using SSMP.Util;
+
+namespace SSMP.Game.Settings;
+
+/// <summary>
+/// Settings class that stores user preferences.
+/// </summary>
+internal class ModSettings : IModSettings {
+    /// <summary>
+    /// The name of the file containing the mod settings.
+    /// </summary>
+    private const string ModSettingsFileName = "modsettings.json";
+
+    /// <inheritdoc/>
+    public event System.Action<string>? ChangedEvent;
+    
+    /// <summary>
+    /// The authentication key for the user.
+    /// </summary>
+    public string? AuthKey { get; set; }
+
+    /// <summary>
+    /// The keybinds for SSMP.
+    /// </summary>
+    [JsonConverter(typeof(PlayerActionSetConverter))]
+    [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
+    public Keybinds Keybinds { get; private set; } = new();
+
+    /// <inheritdoc/>
+    public string ConnectAddress {
+        get;
+        set {
+            if (field == value) return;
+            field = value;
+            ChangedEvent?.Invoke(nameof(ConnectAddress));
+        }
+    } = "";
+
+    /// <inheritdoc/>
+    public int ConnectPort {
+        get;
+        set {
+            if (field == value) return;
+            field = value;
+            ChangedEvent?.Invoke(nameof(ConnectPort));
+        }
+    } = -1;
+
+    /// <inheritdoc/>
+    public string Username {
+        get;
+        set {
+            if (field == value) return;
+            field = value;
+            ChangedEvent?.Invoke(nameof(Username));
+        }
+    } = "";
+
+    /// <inheritdoc/>
+    public bool DisplayPing {
+        get;
+        set {
+            if (field == value) return;
+            field = value;
+            ChangedEvent?.Invoke(nameof(DisplayPing));
+        }
+    } = true;
+
+    public bool ShowSpeedrunTimer { get; set; }
+    public SpeedrunTarget SpeedrunTarget { get; set; } = SpeedrunTarget.FiveHours;
+    public int SpeedrunCustomMinutes { get; set; } = SpeedrunGoal.FiveHours;
+
+    internal int SpeedrunTargetMinutes => SpeedrunGoal.ResolveMinutes(SpeedrunTarget, SpeedrunCustomMinutes);
+
+    /// <summary>
+    /// Whether to draw this player's own name heavier than it is drawn otherwise.
+    ///
+    /// Both this and <see cref="ColourOwnName"/> touch only the name over this player's own head, and only on this
+    /// machine. Nothing about them is sent anywhere: how one player picks themselves out of a fight is no business
+    /// of the other's, and the two do not have to agree.
+    /// </summary>
+    public bool BoldOwnName {
+        get;
+        set {
+            if (field == value) return;
+            field = value;
+            ChangedEvent?.Invoke(nameof(BoldOwnName));
+        }
+    } = true;
+
+    /// <summary>
+    /// Whether to draw this player's own name in <see cref="OwnNameColour"/> instead of white.
+    /// </summary>
+    public bool ColourOwnName {
+        get;
+        set {
+            if (field == value) return;
+            field = value;
+            ChangedEvent?.Invoke(nameof(ColourOwnName));
+        }
+    } = true;
+
+    /// <summary>
+    /// What colour to draw this player's own name in: yellow, green, cyan, orange or red.
+    ///
+    /// A word rather than a number, so that it can be read and changed in this file by hand. Chosen rather than
+    /// handed out by joining order, because a colour that moves is worse than no colour: a player who has learnt to
+    /// follow one has to learn again every time it changes.
+    /// </summary>
+    public string OwnNameColour {
+        get;
+        set {
+            if (field == value) return;
+            field = value;
+            ChangedEvent?.Invoke(nameof(OwnNameColour));
+        }
+    } = "yellow";
+
+    /// <summary>
+    /// Whether to outline the local map icon in this player's cloak colour.
+    /// </summary>
+    public bool OutlineOwnMapIcon {
+        get;
+        set {
+            if (field == value) return;
+            field = value;
+            ChangedEvent?.Invoke(nameof(OutlineOwnMapIcon));
+        }
+    } = true;
+
+    /// <summary>
+    /// Whether to draw an outline in <see cref="OwnNameColour"/> around this player's own hero in a fight with another
+    /// player on the screen (Game.Client.FightOutline), where every player's hero is the same Hornet. Only on this
+    /// machine, like the name settings.
+    /// </summary>
+    public bool OutlineOwnHeroInFights {
+        get;
+        set {
+            if (field == value) return;
+            field = value;
+            ChangedEvent?.Invoke(nameof(OutlineOwnHeroInFights));
+        }
+    } = true;
+
+    /// <summary>
+    /// Whether to use the player's chosen cloak colour for their name and combat outline.
+    /// The original cloak uses <see cref="OwnNameColour"/> for both. Offered only
+    /// where Player Color is installed (USER 10-25: "好想玩联机那个高光跟随player color的颜色呀", then of the name:
+    /// "还有名字颜色没有跟随皮肤"). Kept in the file under the name it had while it was the outlines' alone.
+    /// </summary>
+    [JsonProperty("OutlineInCloakColour")]
+    public bool ColourFromCloak {
+        get;
+        set {
+            if (field == value) return;
+            field = value;
+            ChangedEvent?.Invoke(nameof(ColourFromCloak));
+        }
+    }
+
+    /// <summary>
+    /// Whether to draw the health bars of creatures that were hurt: above their heads, and along the bottom of the
+    /// screen for a boss (see Ui.EnemyHealthBars). Only on this machine, like the name settings. Off unless a player
+    /// switches them on, as the game itself has none (USER 10-13: 血条最好默认关).
+    /// </summary>
+    public bool ShowEnemyHealthBars {
+        get;
+        set {
+            if (field == value) return;
+            field = value;
+            ChangedEvent?.Invoke(nameof(ShowEnemyHealthBars));
+        }
+    }
+
+    /// <summary>
+    /// Local opacity preset for teammates' tool and Silk Skill effects.
+    /// </summary>
+    public string TeammateEffects {
+        get;
+        set {
+            if (field == value) return;
+            field = value;
+            ChangedEvent?.Invoke(nameof(TeammateEffects));
+        }
+    } = "normal";
+
+    /// <summary>
+    /// What this player's own slashes are drawn from (Game.Client.Skin.SlashSkin): empty for the skin that Hornet wears,
+    /// "*" for the game's own art, or else the name of the folder of a skin of Silksong Customizer. Only the look of
+    /// this player's own slashes, which the other players see if they have the same skin.
+    /// </summary>
+    public string SlashSkin {
+        get;
+        set {
+            if (field == value) return;
+            field = value;
+            ChangedEvent?.Invoke(nameof(SlashSkin));
+        }
+    } = "";
+
+    /// <summary>
+    /// Set of addon names for addons that are disabled by the user.
+    /// </summary>
+    // ReSharper disable once AutoPropertyCanBeMadeGetOnly.Global
+    public HashSet<string> DisabledAddons { get; set; } = [];
+
+    /// <summary>
+    /// The last used server settings in a hosted server.
+    /// </summary>
+    public ServerSettings? ServerSettings { get; set; }
+
+    /// <summary>
+    /// The settings for the MatchMaking Server (MMS).
+    /// </summary>
+    public MmsSettings MmsSettings { get; set; } = new();
+
+    public LastRoom? LastRoom { get; set; }
+    
+    /// <summary>
+    /// Load the mod settings from file or create a new instance.
+    /// </summary>
+    /// <returns>The mod settings instance.</returns>
+    public static ModSettings Load() {
+        var path = FileUtil.GetConfigPath();
+        var filePath = Path.Combine(path, ModSettingsFileName);
+        if (!Directory.Exists(path)) {
+            return New();
+        }
+
+        // Try to load the mod settings from the file or construct a new instance if the util returns null
+        var modSettings = FileUtil.LoadObjectFromJsonFile<ModSettings>(filePath);
+
+        return modSettings ?? New();
+
+        ModSettings New() {
+            var newModSettings = new ModSettings();
+            newModSettings.Save();
+            return newModSettings;
+        }
+    }
+
+    /// <summary>
+    /// Save the mod settings to file.
+    /// </summary>
+    public void Save() {
+        var path = FileUtil.GetConfigPath();
+        var filePath = Path.Combine(path, ModSettingsFileName);
+
+        if (!Directory.Exists(path)) {
+            Directory.CreateDirectory(path);
+        }
+
+        FileUtil.WriteObjectToJsonFile(this, filePath);
+    }
+}

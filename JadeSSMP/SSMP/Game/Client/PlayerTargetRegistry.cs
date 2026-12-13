@@ -1,0 +1,246 @@
+using System.Collections.Generic;
+using UnityEngine;
+
+namespace SSMP.Game.Client;
+
+/// <summary>
+/// Tracks remote player objects that can be targeted by host-side enemy FSMs.
+/// </summary>
+internal static class PlayerTargetRegistry {
+    private static readonly HashSet<GameObject> RemotePlayerObjects = [];
+
+    /// <summary>
+    /// The players who are lying in a cocoon rather than standing.
+    ///
+    /// Kept by object, because a death this mod holds never reloads the room and the hero object goes on existing
+    /// the whole time a player lies there - which is why nothing used to take them off the list below, and why the
+    /// enemies in the room went on attacking the spot where they fell.
+    /// </summary>
+    private static readonly HashSet<GameObject> DownedPlayers = [];
+    private static readonly List<GameObject> TrackedPlayersCache = [];
+
+    /// <summary>
+    /// The colliders of each player's body, kept per player object to avoid dynamic allocations (see
+    /// <see cref="GetPlayerColliders"/>).
+    /// </summary>
+    private static readonly Dictionary<GameObject, Collider2D[]> PlayerCollidersCache = new();
+
+    /// <summary>
+    /// Registers a spawned remote player root object for targeting.
+    /// </summary>
+    /// <param name="playerObject">The remote player root object.</param>
+    public static void RegisterRemotePlayer(GameObject playerObject) {
+        RemotePlayerObjects.Add(playerObject);
+        PlayerCollidersCache[playerObject] = playerObject.GetComponents<Collider2D>();
+    }
+
+    /// <summary>
+    /// Removes a remote player root object from targeting.
+    /// </summary>
+    /// <param name="playerObject">The remote player root object to remove.</param>
+    public static void UnregisterRemotePlayer(GameObject? playerObject) {
+        if (playerObject == null) {
+            return;
+        }
+
+        RemotePlayerObjects.Remove(playerObject);
+        PlayerCollidersCache.Remove(playerObject);
+    }
+
+    /// <summary>
+    /// Clears all tracked remote players.
+    /// </summary>
+    public static void ClearRemotePlayers() {
+        RemotePlayerObjects.Clear();
+        PlayerCollidersCache.Clear();
+    }
+
+    /// <summary>
+    /// The colliders of a player's body, by which they stand in a range: those of the player object itself. The game's
+    /// ranges see the player by the player's layer, which only the body of the hero is on; its attacks, its hurt box
+    /// and its pusher are on layers that the ranges do not see. The partner's figure carries a copy of the hero's body
+    /// box on itself. With every collider under the hero counted, the tip of a slash counted as the player standing
+    /// there: a vine that is cut from one side only called off the strikes of a player who stood against it on the
+    /// side it is cut from, as the slash reached into the room behind it, where a strike counts as one from behind
+    /// (USER 10-30, "我朋友打了那个门两三下，那个门都是不可打的状态"), and a creature took a player who swung near it for one
+    /// standing in its reach.
+    /// </summary>
+    public static Collider2D[] GetPlayerColliders(GameObject player) {
+        if (PlayerCollidersCache.TryGetValue(player, out var colliders)) {
+            return colliders;
+        }
+
+        // Fallback (e.g. local player or un-cached remote player)
+        colliders = player.GetComponents<Collider2D>();
+        PlayerCollidersCache[player] = colliders;
+        return colliders;
+    }
+
+
+    /// <summary>
+    /// Walks up the transform hierarchy to find the tracked player root object.
+    /// </summary>
+    /// <param name="gameObject">The object to inspect.</param>
+    /// <returns>The tracked player root if found; otherwise null.</returns>
+    public static GameObject? GetTrackedPlayerRoot(GameObject? gameObject) {
+        var hero = HeroController.instance;
+        var heroObject = hero == null ? null : hero.gameObject;
+
+        while (gameObject != null) {
+            if (gameObject == heroObject || RemotePlayerObjects.Contains(gameObject)) {
+                return gameObject;
+            }
+
+            var parent = gameObject.transform.parent;
+            gameObject = parent == null ? null : parent.gameObject;
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Gets the nearest tracked player to the given requester object.
+    /// </summary>
+    /// <param name="requester">The object requesting a target.</param>
+    /// <returns>The nearest tracked player if one exists; otherwise null.</returns>
+    public static GameObject? GetNearestPlayer(GameObject? requester) {
+        var requesterPosition = requester == null
+            ? Vector3.zero
+            : requester.transform.position;
+
+        return GetNearestPlayer(requesterPosition);
+    }
+
+    /// <summary>
+    /// Gets the nearest tracked player to the given world position.
+    /// </summary>
+    /// <param name="requesterPosition">The position to measure from.</param>
+    /// <returns>The nearest tracked player if one exists; otherwise null.</returns>
+    private static GameObject? GetNearestPlayer(Vector3 requesterPosition) {
+        return GetNearestPlayer(requesterPosition, GetTrackedPlayers());
+    }
+
+    /// <summary>
+    /// Gets the nearest tracked player from a set of candidate objects.
+    /// </summary>
+    /// <param name="requesterPosition">The position to measure from.</param>
+    /// <param name="candidates">The candidate objects to evaluate.</param>
+    /// <returns>The nearest tracked player if one exists; otherwise null.</returns>
+    private static GameObject? GetNearestPlayer(Vector3 requesterPosition, List<GameObject> candidates) {
+        GameObject? nearestPlayer = null;
+        var nearestDistanceSqr = float.MaxValue;
+
+        foreach (var playerObject in candidates) {
+            if (playerObject == null || !playerObject.activeInHierarchy) {
+                continue;
+            }
+
+            var distanceSqr = (playerObject.transform.position - requesterPosition).sqrMagnitude;
+            if (distanceSqr < nearestDistanceSqr) {
+                nearestPlayer = playerObject;
+                nearestDistanceSqr = distanceSqr;
+            }
+        }
+
+        return nearestPlayer;
+    }
+
+    /// <summary>
+    /// Gets a list of all currently tracked active player root objects.
+    /// </summary>
+    /// <returns>A pre-allocated list containing the local hero root and active registered remote player roots.</returns>
+    public static List<GameObject> GetTrackedPlayers() {
+        TrackedPlayersCache.Clear();
+        var hero = HeroController.instance;
+
+        // Nobody stands anywhere while the local player is between two rooms. Until they are put at the door of the
+        // room they walk into, their own figure is still where they left the last room, and so is the partner's
+        // figure, which only goes once the room has changed: both stand in the coordinates of the room next door. The
+        // room being walked into already runs by then, and what in it asked who stood where was answered from the
+        // other room. A boss that lies in wait under the roof of its room heard that a player stood right beside it,
+        // from the door of the room next door, and woke while both players were still at the far end of its room.
+        // It heard it in the very step that hides it under the roof, and the game does nothing more of a step once
+        // something in it has sent the creature on (FsmState.ActivateActions), so the boss never took off what it
+        // wears while it sleeps, and fought in it in the games of both players.
+        if (IsLocalPlayerBetweenRooms(hero)) {
+            return TrackedPlayersCache;
+        }
+
+        if (hero != null && hero.gameObject is { } localPlayer && !IsPlayerDown(localPlayer)) {
+            TrackedPlayersCache.Add(localPlayer);
+        }
+
+        foreach (var playerObject in RemotePlayerObjects) {
+            if (playerObject != null && playerObject.activeInHierarchy && !IsPlayerDown(playerObject)) {
+                TrackedPlayersCache.Add(playerObject);
+            }
+        }
+
+        return TrackedPlayersCache;
+    }
+
+    public static bool IsTrackedPlayer(GameObject? player) {
+        var hero = HeroController.instance;
+        return !IsLocalPlayerBetweenRooms(hero) && IsPresentPlayer(player, hero);
+    }
+
+    internal static bool CanRetargetTo(GameObject? player) => IsPresentPlayer(player, HeroController.SilentInstance);
+
+    private static bool IsPresentPlayer(GameObject? player, HeroController? hero) {
+        return player != null && !IsPlayerDown(player) && (hero != null && player == hero.gameObject ||
+            RemotePlayerObjects.Contains(player) && player.activeInHierarchy);
+    }
+
+    /// <summary>
+    /// Whether the local player has gone out of one room and not yet been put at the door of the next. The game says so
+    /// from the moment the player walks out through a door (HeroController.LeaveScene) until the next room is ready,
+    /// and it puts the player at the door they come in by in the same frame as it says the next thing
+    /// (HeroController.EnterScene), so nothing in between ever sees the player at the door with this still said.
+    /// </summary>
+    private static bool IsLocalPlayerBetweenRooms(HeroController? hero) {
+        return hero != null && hero.transitionState == GlobalEnums.HeroTransitionState.EXITING_SCENE;
+    }
+
+    /// <summary>
+    /// Says whether a player is lying in a cocoon, so that nothing goes after them while they are down.
+    /// </summary>
+    /// <param name="player">The player object.</param>
+    /// <param name="down">Whether they are down.</param>
+    public static void SetPlayerDown(GameObject? player, bool down) {
+        if (player == null) {
+            return;
+        }
+
+        if (down) {
+            DownedPlayers.Add(player);
+        } else {
+            DownedPlayers.Remove(player);
+        }
+    }
+
+    /// <summary>
+    /// Whether a player is lying in a cocoon rather than standing.
+    /// </summary>
+    /// <param name="player">The player object.</param>
+    /// <returns><see langword="true"/> when they are down; otherwise <see langword="false"/>.</returns>
+    public static bool IsPlayerDown(GameObject player) {
+        return DownedPlayers.Count > 0 && DownedPlayers.Contains(player);
+    }
+
+    /// <summary>
+    /// Determines whether the supplied object represents a vanilla hero, local player, remote tracked player,
+    /// or another player-like target that should be eligible for retargeting.
+    /// </summary>
+    public static bool IsHeroLikeObject(GameObject? obj) {
+        if (obj == null) {
+            return false;
+        }
+
+        return obj.name == "Hero_Hornet(Clone)" ||
+               obj.name == "Hero_Hornet" ||
+               obj.name == "Player Prefab" ||
+               obj.CompareTag("Player") ||
+               obj.GetComponent<HeroController>() != null ||
+               GetTrackedPlayerRoot(obj) != null;
+    }
+}

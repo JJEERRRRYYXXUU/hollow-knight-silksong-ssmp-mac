@@ -1,0 +1,184 @@
+using System.Collections.Generic;
+using SSMP.Math;
+
+namespace SSMP.Networking.Packet.Data;
+
+/// <summary>
+/// Packet data for the client-bound player enter scene data.
+/// </summary>
+internal class ClientPlayerEnterScene : GenericClientData {
+    /// <summary>
+    /// The scene that the player entered. The server only knows which scene a player is in once they said so, so a
+    /// player who has just left a scene is still told about players entering it for a moment; the name is what lets
+    /// them tell.
+    /// </summary>
+    public string SceneName { get; set; } = "";
+
+    /// <summary>
+    /// The position of the player.
+    /// </summary>
+    public Vector2 Position { get; set; } = null!;
+
+    /// <summary>
+    /// The scale of the player.
+    /// </summary>
+    public bool Scale { get; set; }
+
+    /// <summary>
+    /// The ID of the animation clip of the player.
+    /// </summary>
+    public ushort AnimationClipId { get; set; }
+
+    /// <summary>
+    /// Construct the client player enter scene data.
+    /// </summary>
+    public ClientPlayerEnterScene() {
+        IsReliable = true;
+        DropReliableDataIfNewerExists = false;
+    }
+
+    /// <inheritdoc />
+    public override void WriteData(IPacket packet) {
+        packet.Write(Id);
+        packet.Write(SceneName);
+
+        packet.Write(Position);
+        packet.Write(Scale);
+
+        packet.Write(AnimationClipId);
+    }
+
+    /// <inheritdoc />
+    public override void ReadData(IPacket packet) {
+        Id = packet.ReadUShort();
+        SceneName = packet.ReadString();
+
+        Position = packet.ReadVector2();
+        Scale = packet.ReadBool();
+
+        AnimationClipId = packet.ReadUShort();
+    }
+}
+
+/// <summary>
+/// Packet data for the client player already in scene data.
+/// </summary>
+internal class ClientPlayerAlreadyInScene : IOrderedStateUpdate {
+    /// <inheritdoc />
+    public bool IsReliable => true;
+
+    /// <inheritdoc />
+    public bool DropReliableDataIfNewerExists => false;
+
+    public long OriginalOrder { get; set; }
+
+    /// <summary>
+    /// List of client player enter scene data instances.
+    /// </summary>
+    public List<ClientPlayerEnterScene> PlayerEnterSceneList { get; }
+
+    /// <summary>
+    /// Whether the receiving player is scene host.
+    /// </summary>
+    public bool SceneHost { get; set; }
+
+    /// <summary>
+    /// The scene that this is the state of. A player who leaves a scene right after entering it gets the answer for
+    /// it in the next scene, where it describes nothing that is there.
+    /// </summary>
+    public string SceneName { get; set; } = "";
+
+    /// <summary>
+    /// Construct the client player already in scene data.
+    /// </summary>
+    public ClientPlayerAlreadyInScene() {
+        PlayerEnterSceneList = [];
+    }
+
+    /// <inheritdoc />
+    public void WriteData(IPacket packet) {
+        var length = System.Math.Min(byte.MaxValue, PlayerEnterSceneList.Count);
+
+        packet.Write((byte) length);
+
+        for (var i = 0; i < length; i++) {
+            PlayerEnterSceneList[i].WriteData(packet);
+        }
+
+        packet.Write(SceneHost);
+        packet.Write(SceneName);
+    }
+
+    /// <inheritdoc />
+    public void ReadData(IPacket packet) {
+        int length = packet.ReadByte();
+        for (var i = 0; i < length; i++) {
+            // Create new instance of generic type
+            var instance = new ClientPlayerEnterScene();
+
+            // Read the packet data into the instance
+            instance.ReadData(packet);
+
+            // And add it to our already initialized list
+            PlayerEnterSceneList.Add(instance);
+        }
+
+        SceneHost = packet.ReadBool();
+        SceneName = packet.ReadString();
+    }
+}
+
+/// <summary>
+/// Packet data for the server-bound player enter scene data.
+/// </summary>
+internal class ServerPlayerEnterScene : IOrderedStateUpdate {
+    internal uint Visit { get; set; }
+    public long OriginalOrder { get; set; }
+
+    /// <inheritdoc />
+    public bool IsReliable => true;
+
+    /// <inheritdoc />
+    public bool DropReliableDataIfNewerExists => false;
+
+    /// <summary>
+    /// The new scene name that the player entered.
+    /// </summary>
+    public string NewSceneName { get; set; } = null!;
+
+    /// <summary>
+    /// The position of the player.
+    /// </summary>
+    public Vector2 Position { get; set; } = null!;
+
+    /// <summary>
+    /// The scale of the player.
+    /// </summary>
+    public bool Scale { get; set; }
+
+    /// <summary>
+    /// The ID of the animation clip of the player.
+    /// </summary>
+    public ushort AnimationClipId { get; set; }
+
+    /// <inheritdoc />
+    public void WriteData(IPacket packet) {
+        packet.Write(NewSceneName);
+        packet.Write(Visit);
+
+        packet.Write(Position);
+        packet.Write(Scale);
+
+        packet.Write(AnimationClipId);
+    }
+
+    /// <inheritdoc />
+    public void ReadData(IPacket packet) {
+        NewSceneName = packet.ReadString();
+        Visit = packet.ReadUInt();
+
+        Position = packet.ReadVector2();
+        Scale = packet.ReadBool();
+        AnimationClipId = packet.ReadUShort();
+    }
+}

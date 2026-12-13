@@ -1,0 +1,7 @@
+# Generated plugin metadata
+
+The SSMP build uses [Hamunii.BepInEx.AutoPlugin 2.1.0](https://www.nuget.org/packages/Hamunii.BepInEx.AutoPlugin/2.1.0) by Hamunii and BepInEx. Its [generator](https://github.com/Hamunii/BepInEx.AutoPlugin/blob/29243a5e058fa399edbf2f8aa7fbdcb7dd8aa078/BepInEx.AutoPlugin/AutoPluginGenerator.cs) emits two marker attributes and the plugin declaration, identifier, name and version. The generator is a build tool. Its DLL is absent from the runtime package. The authors specify LGPL-3.0-or-later. [AutoPlugin-LGPL-3.0.txt](AutoPlugin-LGPL-3.0.txt) preserves their [license file](https://github.com/Hamunii/BepInEx.AutoPlugin/blob/29243a5e058fa399edbf2f8aa7fbdcb7dd8aa078/LICENSE). The accompanying GNU GPL v3 text is in `AutoPlugin-REFERENCE-LGPL-3.0-with-GPL-3.0.txt` in the existing license set.
+
+The [Roslyn compiler helper](https://github.com/dotnet/roslyn/blob/244bb3e494d376a6e79b555a87354ef3a4ed1138/src/Compilers/Core/Portable/SourceGeneration/IncrementalContexts.cs#L256-L263) supplies the empty Microsoft.CodeAnalysis.EmbeddedAttribute class at the generator’s request. [Roslyn-MIT.txt](Roslyn-MIT.txt) preserves the [MIT notice](https://github.com/dotnet/roslyn/blob/244bb3e494d376a6e79b555a87354ef3a4ed1138/License.txt) from the .NET Foundation and Contributors.
+
+These credits identify tooling and template origins. The upstream SSMP declaration remains LGPL-2.1-or-later.

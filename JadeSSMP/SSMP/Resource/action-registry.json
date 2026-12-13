@@ -1,0 +1,198 @@
+[
+  {
+    "type": "GetPosition",
+    "targeted_fsm": true
+  },
+  {
+    "type": "GetXDistance",
+    "targeted_fsm": true
+  },
+  {
+    "type": "CheckXPosition",
+    "targeted_fsm": true
+  },
+  {
+    "type": "GetDistance",
+    "targeted_fsm": true
+  },
+  {
+    "type": "CheckTargetDirection",
+    "targeted_fsm": true
+  },
+  {
+    "type": "GetScale",
+    "targeted_where_player": true
+  },
+  {
+    "type": "CheckAlertRange",
+    "targeted_fsm": true
+  },
+  {
+    "type": "CheckCanSeeHero",
+    "targeted_fsm": true
+  },
+  {
+    "type": "GetAngleToTarget2D",
+    "targeted_fsm": true
+  },
+  {
+    "type": "DistanceBetweenPoints2D",
+    "targeted_fsm": true
+  },
+  {
+    "type": "SetGameObject",
+    "targeted_where_player": true
+  },
+  {
+    "type": "FaceDirection",
+    "targeted_fsm": true
+  },
+  {
+    "type": "FaceObject",
+    "targeted_fsm": true
+  },
+  {
+    "type": "ChaseObjectV2",
+    "targeted_fsm": true
+  },
+  {
+    "type": "DistanceFly",
+    "targeted_fsm": true
+  },
+  {
+    "type": "DistanceFlyV2",
+    "targeted_fsm": true
+  },
+  {
+    "type": "DistanceFlySmooth",
+    "targeted_fsm": true
+  },
+  {
+    "type": "ChaseObjectGround",
+    "targeted_fsm": true
+  },
+  {
+    "type": "FaceObjectV2",
+    "targeted_fsm": true
+  },
+  {
+    "type": "ChaseObject",
+    "targeted_fsm": true
+  },
+  {
+    "type": "FireAtTarget",
+    "targeted_fsm": true
+  },
+  {
+    "type": "TakeSilk",
+    "targeted_fsm": true
+  },
+  {
+    "type": "ChaseObjectV3",
+    "targeted_fsm": true
+  },
+  {
+    "type": "ChaseObjectVertical",
+    "targeted_fsm": true
+  },
+  {
+    "type": "ChaseObjectWisp",
+    "targeted_fsm": true
+  },
+  {
+    "type": "CheckFacingTarget",
+    "targeted_fsm": true
+  },
+  {
+    "type": "CheckPassedTarget",
+    "targeted_fsm": true
+  },
+  {
+    "type": "CheckYPosition",
+    "targeted_where_player": true
+  },
+  {
+    "type": "DistanceFlyHorizontal",
+    "targeted_fsm": true
+  },
+  {
+    "type": "DistanceFlyV3",
+    "targeted_fsm": true
+  },
+  {
+    "type": "DistanceWalk",
+    "targeted_fsm": true
+  },
+  {
+    "type": "DistanceWalkServitor",
+    "targeted_fsm": true
+  },
+  {
+    "type": "DistanceWalkServitorV",
+    "targeted_fsm": true
+  },
+  {
+    "type": "DockClamberCheck",
+    "targeted_fsm": true
+  },
+  {
+    "type": "FaceObjectV3",
+    "targeted_fsm": true
+  },
+  {
+    "type": "FaceObjectV4",
+    "targeted_fsm": true
+  },
+  {
+    "type": "FaceObjectV5",
+    "targeted_fsm": true
+  },
+  {
+    "type": "FindClosest",
+    "targeted_where_player": true
+  },
+  {
+    "type": "GetDirection2D",
+    "targeted_fsm": true
+  },
+  {
+    "type": "GetDistanceV2",
+    "targeted_fsm": true
+  },
+  {
+    "type": "GetPosition2D",
+    "targeted_where_player": true
+  },
+  {
+    "type": "GetPosition2d",
+    "targeted_where_player": true
+  },
+  {
+    "type": "GetYDistance",
+    "targeted_fsm": true
+  },
+  {
+    "type": "MovedPastTargetEvent",
+    "targeted_fsm": true
+  },
+  {
+    "type": "RayCast2dV2",
+    "targeted_where_player": true
+  },
+  {
+    "type": "SetPositionToObject",
+    "targeted_where_player": true
+  },
+  {
+    "type": "SetPositionToObject2D",
+    "targeted_where_player": true
+  },
+  {
+    "type": "SetPositionToObject2DV2",
+    "targeted_where_player": true
+  },
+  {
+    "type": "Tk2DAnimationByDirection",
+    "targeted_fsm": true
+  }
+]

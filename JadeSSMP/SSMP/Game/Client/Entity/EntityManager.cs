@@ -1,0 +1,395 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Reflection;
+using SSMP.Networking.Client;
+using MonoMod.RuntimeDetour;
+using UnityEngine;
+using UnityEngine.SceneManagement;
+using Logger = SSMP.Logging.Logger;
+using Object = UnityEngine.Object;
+
+#pragma warning disable CS0618 // Type or member is obsolete
+
+namespace SSMP.Game.Client.Entity;
+
+/// <summary>
+/// Knows who runs the room that this game is in, and finds the creatures of the room, which every game runs by itself
+/// (see <see cref="OwnCreatures"/>).
+/// </summary>
+internal class EntityManager {
+    /// <summary>
+    /// The net client, to know whether this game is connected.
+    /// </summary>
+    private readonly NetClient _netClient;
+
+    /// <summary>
+    /// Detour hook for a room picking which one of a group of its creatures comes out (<see cref="OnPickRandomChild"/>).
+    /// </summary>
+    private Hook? _pickRandomChildHook;
+
+    /// <summary>
+    /// Has the pick of a group of the room that holds a creature that every game runs by itself made as the scene
+    /// host's game makes it, which tells the others which of the group are out (see CoopSave.RoomPicks): whether it
+    /// took the pick, made here or not. Given by the code of the two-player save.
+    /// </summary>
+    public static Func<Action<ActivateRandomChild>, ActivateRandomChild, bool>? PicksOwnGroup { get; set; }
+
+    /// <summary>
+    /// The creatures that the creatures of the room and the room itself make.
+    /// </summary>
+    private readonly RoomCreatures _roomCreatures = new();
+
+    private SceneAuthority _sceneAuthority;
+    private Scene _trackedScene;
+
+    public bool? SceneRole => _sceneAuthority.Role;
+    public bool IsSceneHost => SceneRole == true;
+
+    /// <summary>
+    /// Whether another player walked into the scene before the role of this game in it was determined, when nothing
+    /// was sent again for them (see <see cref="OnPlayerEnterScene"/>); cleared as the role is determined.
+    /// </summary>
+    private bool _enteredBeforeRoleDetermined;
+
+    /// <summary>
+    /// Whether the server told the client if it is the scene host of the current scene.
+    /// </summary>
+    public bool IsSceneRoleDetermined => SceneRole.HasValue;
+
+    /// <summary>
+    /// Called once this game is settled as the one that runs the room it is in, after other players walked into it
+    /// while that was not settled yet: what the scene host's game tells a player who walks in, which their walking in
+    /// did not, goes to them now.
+    /// </summary>
+    public event System.Action<bool>? SettledAsHostWithOthersIn;
+    public event System.Action<Scene>? RoomCreaturesLoaded;
+
+    public EntityManager(NetClient netClient) {
+        _netClient = netClient;
+    }
+
+    /// <summary>
+    /// Register the hooks by which the creatures of the room are found.
+    /// </summary>
+    public void RegisterHooks() {
+        SceneManager.sceneLoaded += OnSceneLoaded;
+        SceneManager.activeSceneChanged += OnSceneChanged;
+
+        _pickRandomChildHook = new Hook(
+            typeof(ActivateRandomChild).GetMethod(
+                "DoActivateRandomChildren",
+                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance
+            ),
+            OnPickRandomChild
+        );
+
+        _roomCreatures.RegisterHooks();
+    }
+
+    /// <summary>
+    /// Deregister the hooks by which the creatures of the room are found.
+    /// </summary>
+    public void DeregisterHooks() {
+        SceneManager.sceneLoaded -= OnSceneLoaded;
+        SceneManager.activeSceneChanged -= OnSceneChanged;
+
+        _pickRandomChildHook?.Dispose();
+        _pickRandomChildHook = null;
+
+        _roomCreatures.DeregisterHooks();
+        _roomCreatures.Clear();
+    }
+
+    public bool CanApplySceneRole(long order, bool transfer = false) => _sceneAuthority.CanApply(order, transfer);
+
+    public bool ApplySceneRole(bool host, long order, bool transfer = false) {
+        var tookOver = _sceneAuthority.Set(host, order, transfer);
+        var tellPlayers = host && _enteredBeforeRoleDetermined;
+        _enteredBeforeRoleDetermined = false;
+        Logger.Info(host ? "We are scene host" : "We are scene client");
+        OwnThreads.OnRoleSettled();
+        if (tellPlayers) {
+            SettledAsHostWithOthersIn?.Invoke(tookOver);
+        }
+
+        if (tookOver) {
+            GamePatcher.RetellOwnWalks();
+        }
+
+        return tookOver;
+    }
+
+    public void ResetSceneRole() {
+        _sceneAuthority = default;
+        _enteredBeforeRoleDetermined = false;
+    }
+
+    /// <summary>
+    /// Called when another player walks into the scene of this game: one who does before this game's role in it is
+    /// determined is noted (see <see cref="SettledAsHostWithOthersIn"/>).
+    /// </summary>
+    public void OnPlayerEnterScene() {
+        if (!IsSceneRoleDetermined) {
+            _enteredBeforeRoleDetermined = true;
+        }
+    }
+
+    public void FindLoadedRoom(Scene scene) {
+        if (_trackedScene != scene) {
+            OwnCreatures.Clear();
+        }
+
+        FindActiveSceneCreatures(scene);
+        for (var i = 0; i < SceneManager.sceneCount; i++) {
+            var loaded = SceneManager.GetSceneAt(i);
+            if (loaded.isLoaded && loaded != scene) {
+                OnSceneLoaded(loaded, LoadSceneMode.Additive);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Callback method for when the scene changes. Forgets the creatures of the room that is left and finds those of
+    /// the new one.
+    /// </summary>
+    /// <param name="oldScene">The old scene.</param>
+    /// <param name="newScene">The new scene.</param>
+    private void OnSceneChanged(Scene oldScene, Scene newScene) {
+        ResetSceneRole();
+        _roomCreatures.Clear();
+        OwnCreatures.Clear();
+
+        if (!_netClient.IsConnected) return;
+
+        FindActiveSceneCreatures(newScene);
+        RoomCreaturesLoaded?.Invoke(newScene);
+    }
+
+    private void FindActiveSceneCreatures(Scene scene) {
+        _trackedScene = scene;
+        FindRoomCreatures(scene);
+    }
+
+    /// <summary>
+    /// Callback method for when a scene is loaded.
+    /// </summary>
+    /// <param name="scene">The scene that is loaded.</param>
+    /// <param name="mode">The load scene mode.</param>
+    private void OnSceneLoaded(Scene scene, LoadSceneMode mode) {
+        var activeScene = SceneManager.GetActiveScene().name;
+
+        // Boss/boss-defeated scenes share a name prefix with the base scene; skip unrelated additively-loaded scenes.
+        if (!scene.name.StartsWith(activeScene) || scene.name.Equals(activeScene)) return;
+
+        // The room the player is walking into is loaded beside this one before it takes over, and many rooms are
+        // named after the room next to them with a letter added. Taken for a part of this room, its creatures were
+        // found here first. They are found when the room takes over.
+        var gameManager = global::GameManager.instance;
+        if (gameManager != null && scene.name == gameManager.nextSceneName) {
+            Logger.Info($"Scene loaded ({scene.name}) is the room being entered, not a part of this one");
+            return;
+        }
+
+        Logger.Info($"Additional scene loaded ({scene.name}), looking for creatures");
+        FindRoomCreatures(scene);
+    }
+
+    /// <summary>
+    /// Finds the creatures of the given scene, which every game runs by itself.
+    /// </summary>
+    /// <param name="scene">The scene to find creatures in.</param>
+    private void FindRoomCreatures(Scene scene) {
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        var fsms = FindSceneFsms(scene);
+        var poolsGrown = GamePatcher.GrowSenderPools(fsms);
+        if (poolsGrown > 0) {
+            fsms = FindSceneFsms(scene);
+        }
+        var prepared = watch.Elapsed.TotalMilliseconds;
+
+        var looked = 0;
+        foreach (var obj in CollectCandidates(scene, fsms)) {
+            looked++;
+
+            // One creature that cannot be taken leaves the others of the room to be taken all the same. What it threw
+            // went out of the handler of the room's change, into the game's own log, which this game does not write
+            // (BepInEx could not start its writer), and the rest of the room went untaken
+            try {
+                Take(obj);
+            } catch (Exception e) {
+                var name = obj == null ? "?" : obj.name;
+                Logger.Error($"Could not take the creature '{name}' in '{scene.name}':\n{e}");
+            }
+        }
+
+        var found = watch.Elapsed.TotalMilliseconds;
+        _roomCreatures.FindMakers(scene);
+        var makers = watch.Elapsed.TotalMilliseconds - found;
+        Logger.Info(
+            $"[Load] Finding the creatures of '{scene.name}' took {found:F1} ms ({looked} object(s) looked at), " +
+            $"finding what makes creatures {makers:F1} ms; preparing {fsms.Length} FSM(s) and " +
+            $"{poolsGrown} expanded pool(s) took {prepared:F1} ms"
+        );
+    }
+
+    private static PlayMakerFSM[] FindSceneFsms(Scene scene) =>
+        Object.FindObjectsByType<PlayMakerFSM>(FindObjectsInactive.Include, FindObjectsSortMode.InstanceID)
+              .Where(fsm => fsm.gameObject.scene == scene).ToArray();
+
+    /// <summary>
+    /// Takes an object of the room as a creature that every game runs by itself, if it is one.
+    /// </summary>
+    /// <param name="gameObject">The object.</param>
+    private static void Take(GameObject gameObject) {
+        // What is in a place that each player has to themselves is each player's own (see PersonalPlaces)
+        if (PersonalPlaces.Contains(gameObject) || !EntityRegistry.TryGetEntry(gameObject, out var entry)) {
+            return;
+        }
+
+        if (IsTalkOnly(gameObject, entry)) {
+            Logger.Info(
+                $"Left '{gameObject.name}' to each game: it only talks, though its name reads as ({entry.Type})"
+            );
+        } else if (entry.EachGameAlone) {
+            OwnCreatures.TakeAlone(gameObject);
+        } else {
+            OwnCreatures.Take(gameObject, entry.Type);
+        }
+    }
+
+    /// <summary>
+    /// Whether an object of the room is a character that only talks, which matched the entry of a creature by its name
+    /// alone: it cannot be hurt, and a talk with it goes to an FSM of its own that the entry names. The entries match
+    /// every object whose name contains the creature's, so a knight resting between fights (one talk FSM, nothing to
+    /// hit) became the knight who fights. Taken for the creature, its talk ran in the scene host's game alone and the
+    /// other player could not talk to it at all. Left alone, each game runs it, as it runs every other character that
+    /// only talks.
+    /// </summary>
+    /// <param name="gameObject">The object.</param>
+    /// <param name="entry">The entry it matched.</param>
+    private static bool IsTalkOnly(GameObject gameObject, EntityRegistryEntry entry) {
+        if (gameObject.GetComponent<HealthManager>() != null) {
+            return false;
+        }
+
+        foreach (var npc in gameObject.GetComponentsInChildren<PlayMakerNPC>(true)) {
+            var target = npc.CustomEventTarget != null ? npc.CustomEventTarget : GetDialogueFsm(npc);
+            if (target != null && target.gameObject == gameObject && entry.ContainsFsmName(target.FsmName) &&
+                !EntityRegistry.IsEachGameFsm(entry.Type, target.FsmName)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// The FSM that a talking character tells about its talk when nothing else is set to hear it.
+    /// </summary>
+    private static PlayMakerFSM? GetDialogueFsm(PlayMakerNPC npc) {
+        return typeof(PlayMakerNPC).GetField(
+            "dialogueFsm",
+            BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic
+        )?.GetValue(npc) as PlayMakerFSM;
+    }
+
+    /// <summary>
+    /// Gathers all GameObjects in the scene that may be creatures.
+    /// Handles EnemyDeathEffects owners and several component-driven object types
+    /// (Climber, Walker, BigCentipede, CameraLockArea, DreamPlatform, FlockFlyer).
+    /// </summary>
+    private static IEnumerable<GameObject> CollectCandidates(Scene scene, PlayMakerFSM[] fsms) {
+        var fromDeathEffects = Object.FindObjectsOfType<EnemyDeathEffects>()
+                                     .Where(e => e.gameObject.scene == scene)
+                                     .Select(PreInstantiated);
+
+        var fromFsms = fsms.Select(fsm => fsm.gameObject).Where(obj => obj.scene == scene);
+
+        var fromComponents = new[] {
+            Object.FindObjectsOfType<Climber>(true).Select(c => c.gameObject),
+            Object.FindObjectsOfType<Walker>(true).Select(c => c.gameObject),
+            Object.FindObjectsOfType<BigCentipede>(true).Select(c => c.gameObject),
+            Object.FindObjectsOfType<CameraLockArea>(true).Select(c => c.gameObject),
+            Object.FindObjectsOfType<DreamPlatform>(true).Select(c => c.gameObject),
+            // Also the ones not out yet: many wait in a part of the room that is only switched on after this
+            Object.FindObjectsOfType<FlockFlyer>(true).Select(c => c.gameObject),
+        }.SelectMany(x => x);
+
+        // What the shell of a creature makes ahead of time to let out when the creature dies is not in the room until
+        // then, and it is taken when it is let out (RoomCreatures). Taken as the room starts, the ones in a room were
+        // taken for a single creature: they wait alike where the game makes them
+        var madeAhead = Object.FindObjectsOfType<PreInstantiateGameObject>(true)
+                              .Select(shell => shell.InstantiatedGameObject)
+                              .ToHashSet();
+
+        var accepted = new HashSet<GameObject>();
+        var children = new List<GameObject>();
+        foreach (var obj in fromDeathEffects.Concat(fromFsms)) {
+            if (obj == null) {
+                continue;
+            }
+
+            children.Clear();
+            var transform = obj.transform;
+            var childCount = transform.childCount;
+            for (var i = 0; i < childCount; i++) {
+                children.Add(transform.GetChild(i).gameObject);
+            }
+
+            if (Accept(obj)) {
+                yield return obj;
+            }
+
+            foreach (var child in children) {
+                if (Accept(child)) {
+                    yield return child;
+                }
+            }
+        }
+
+        foreach (var obj in fromComponents) {
+            if (Accept(obj)) {
+                yield return obj;
+            }
+        }
+
+        bool Accept(GameObject obj) =>
+            !accepted.Contains(obj) && obj != null && obj.scene == scene && !IsCorpseObject(obj) &&
+            !madeAhead.Contains(obj) && accepted.Add(obj);
+    }
+
+    private static bool IsCorpseObject(GameObject gameObject) {
+        return gameObject.name.StartsWith("corpse", StringComparison.OrdinalIgnoreCase) ||
+               gameObject.GetComponentInParent<Corpse>()       != null ||
+               gameObject.GetComponentInParent<ActiveCorpse>() != null ||
+               gameObject.GetComponentInParent<CorpseItems>()  != null;
+    }
+
+    /// <summary>
+    /// The object of given death effects, with what they make ahead of time made.
+    /// </summary>
+    private static GameObject PreInstantiated(EnemyDeathEffects deathEffects) {
+        try {
+            deathEffects.PreInstantiate();
+        } catch (Exception) {
+            // PersonalObjectPool objects cannot be pre-instantiated this early.
+        }
+
+        return deathEffects.gameObject;
+    }
+
+    /// <summary>
+    /// Has the pick of which one of a group of creatures of the room comes out made as the scene host's game tells, for
+    /// a group that holds a creature that every game runs by itself (see <see cref="PicksOwnGroup"/>).
+    ///
+    /// Some rooms keep a few of the same creature under one object that lets one of them out at random, and has one
+    /// picked again each time a creature has dug back into the ground. The creature asks for that itself, in every
+    /// game, and each game rolled for itself.
+    /// </summary>
+    private static void OnPickRandomChild(Action<ActivateRandomChild> orig, ActivateRandomChild self) {
+        if (PicksOwnGroup?.Invoke(orig, self) != true) {
+            orig(self);
+        }
+    }
+}

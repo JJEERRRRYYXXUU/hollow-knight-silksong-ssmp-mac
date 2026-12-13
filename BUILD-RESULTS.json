@@ -1,0 +1,103 @@
+{
+  "base": "v0.7.1",
+  "commit": "24d6ac392aa131c56204f951ce37648451d46326",
+  "game_executed_during_build_review": false,
+  "guard_repeated_sha256": "7d0bf1415cc67c8dcc0ba43368b2d2504c0fc7d026371e44f3bec1ce4bc04759",
+  "host": "macOS arm64",
+  "method_bodies": 15622,
+  "patched_from_official_sha256": "8592502bd3eb43883f7c89f3c45089f257a42b4277b37d5a34ee2f2c9aa3e776",
+  "references": 34,
+  "release": "RC2",
+  "resources": 37,
+  "source_assemblies": {
+    "mac10": {
+      "byte_identical_to_released_reference": false,
+      "bytes": 4207616,
+      "different_code_bodies": 135,
+      "different_signature_fingerprints": 0,
+      "different_type_fingerprints": 3,
+      "dll_sha256": "d2b8dda4c8c7c0670ddef95178596bd69e59c25f110619fc861a2244331d9605",
+      "errors": 0,
+      "locked_packages": 40,
+      "sdk": "10.0.405",
+      "warnings": [
+        "CS0618 HarpoonWatch.cs lines 193 and 292"
+      ]
+    },
+    "mac11": {
+      "byte_identical_to_released_reference": false,
+      "bytes": 4205056,
+      "clean_repeat_sha256_matched": true,
+      "different_code_bodies": 1,
+      "different_signature_fingerprints": 0,
+      "different_type_fingerprints": 0,
+      "dll_sha256": "3e2be6eb4ca2502dea2e16a355673b5ce0d6b50d35568dca39578d43bf8fb594",
+      "errors": 0,
+      "locked_packages": 40,
+      "sdk": "11.0.101",
+      "warnings": [
+        "CS0618 HarpoonWatch.cs lines 193 and 292"
+      ]
+    },
+    "mac9": {
+      "byte_identical_to_released_reference": false,
+      "bytes": 4208640,
+      "different_code_bodies": 148,
+      "different_signature_fingerprints": 2,
+      "different_type_fingerprints": 3,
+      "dll_sha256": "f51a020bd9c1bac1d22504c796a792d8c32ecc45519597c81a34b62e82453fbf",
+      "errors": 0,
+      "locked_packages": 40,
+      "sdk": "9.0.321",
+      "warnings": [
+        "CS0618 HarpoonWatch.cs lines 193 and 292"
+      ]
+    },
+    "stock10": {
+      "byte_identical_to_released_reference": false,
+      "bytes": 4207616,
+      "different_code_bodies": 134,
+      "different_signature_fingerprints": 0,
+      "different_type_fingerprints": 3,
+      "dll_sha256": "aa91442b50ea9881da8e0b6da16b00c2a4577cf9010f0457cca98592cae43931",
+      "errors": 0,
+      "locked_packages": 40,
+      "sdk": "10.0.405",
+      "warnings": [
+        "CS0618 HarpoonWatch.cs lines 193 and 292"
+      ]
+    },
+    "stock11": {
+      "byte_identical_to_released_reference": false,
+      "bytes": 4205056,
+      "clean_repeat_sha256_matched": true,
+      "different_code_bodies": 0,
+      "different_signature_fingerprints": 0,
+      "different_type_fingerprints": 0,
+      "dll_sha256": "4cbe8156d35c52bbd129c566412088579e944cb277a43fa78fcdda5bf5520ec6",
+      "errors": 0,
+      "locked_packages": 40,
+      "sdk": "11.0.101",
+      "warnings": [
+        "CS0618 HarpoonWatch.cs lines 193 and 292"
+      ]
+    },
+    "stock9": {
+      "byte_identical_to_released_reference": false,
+      "bytes": 4208640,
+      "different_code_bodies": 147,
+      "different_signature_fingerprints": 2,
+      "different_type_fingerprints": 3,
+      "dll_sha256": "440e87dd0e43c268f9d616abfbf40ed0abf10fd8b5c22c79eee3c6d31c1bbd91",
+      "errors": 0,
+      "locked_packages": 40,
+      "sdk": "9.0.321",
+      "warnings": [
+        "CS0618 HarpoonWatch.cs lines 193 and 292"
+      ]
+    }
+  },
+  "stock_11_metadata_delta_bytes": 76,
+  "stock_reference_sha256": "83a1b6e0e4828811fec165a5a41bb3d15643237a744a06e16bf3233b027f8052",
+  "verified": "2026-12-13"
+}

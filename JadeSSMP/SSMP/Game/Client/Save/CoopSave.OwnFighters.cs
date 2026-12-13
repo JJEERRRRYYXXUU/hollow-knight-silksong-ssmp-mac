@@ -1,0 +1,325 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Runtime.CompilerServices;
+using HutongGames.PlayMaker;
+using SSMP.Game.Client.Entity;
+using SSMP.Networking.Packet.Data;
+using UnityEngine;
+using Logger = SSMP.Logging.Logger;
+
+namespace SSMP.Game.Client.Save;
+
+// SSMP.Fsm hides the Fsm type of PlayMaker in this namespace
+using Fsm = HutongGames.PlayMaker.Fsm;
+
+/// <summary>
+/// The creatures that fight the room's creatures beside the players, as the allies of some fights do, which every
+/// game runs by itself (see EntityRegistryEntry.FightsCreatures). Which creature one goes for is the scene host's
+/// game's pick, and so is what it does by where that creature is, as what a creature does by where a player is, but
+/// for the end of its run at it, as of a run at a player (see EndsRun; USER 11-27 "这么定行", of the pick following the
+/// scene host's as the look at a player does). Each game's would pick the creature nearest it there, and choose its
+/// charge, jump or slash by how far that one is: a creature a little elsewhere in each game, or one that waits for a
+/// step of the scene host's there, would have it pick another and choose another move (USER "两边的NPC会因为怪的位置有微
+/// 小的不同而用不一样的招吗"). The state that picks it goes by the players (see GoesByPlayers), and every step tells the
+/// creature that it fights there (see ToldValues.FoughtCreature): the games that follow wait there for the scene host's
+/// step and fight that one. What it does by where that creature is already went so, as the actions of the kinds that
+/// look at a player look at anything else than the creature itself (see LooksAtPlayers). Whether that creature is still
+/// there is each game's own look, which needs no wait in a move: its death goes to every game, as any death does, and
+/// the next pick is the scene host's again. One of them picks it by a part that it lets go of and goes after, which
+/// stands where that creature is all along (see StandsForFought). Its blows land in each game on that game's creatures.
+/// It comes out in every game where it is out in another, and so does a creature of another kind whose entry says so
+/// (see ComesOutAsThere).
+/// </summary>
+internal partial class CoopSave {
+    /// <summary>
+    /// The kind of action by which two of the creatures that fight the room's creatures pick the one they go for: the
+    /// nearest of those in their range.
+    /// </summary>
+    private const string FightPickActionType = "GetTrackTriggerClosestObject";
+
+    /// <summary>
+    /// The tag that the game marks the creatures with that the second sentinel fights beside the players, of which the
+    /// cursor that it goes after picks the nearest to itself, wherever in the room (FindClosest).
+    /// </summary>
+    private const string FoughtTag = "Song Knight Target";
+
+    /// <summary>
+    /// The variables in which each state machine of a creature that fights the room's creatures keeps the creature
+    /// that it fights, found the first time they are asked for (see <see cref="FoughtBy"/>).
+    /// </summary>
+    private static readonly ConditionalWeakTable<Fsm, HashSet<string>> Fought = new();
+
+    /// <summary>
+    /// The variables in which a state machine keeps the creature that it fights, those in which its picks keep what
+    /// they found, like the 'Target' of one ally and the 'Target Enemy' of another, for one of a creature that fights
+    /// the room's creatures; none for any other.
+    /// </summary>
+    private static HashSet<string> FoughtBy(Fsm fsm) {
+        if (Fought.TryGetValue(fsm, out var names)) {
+            return names;
+        }
+
+        names = new HashSet<string>(StringComparer.Ordinal);
+        if (fsm.GameObject is { } owner && OwnCreatures.FightsCreatures(owner)) {
+            foreach (var state in fsm.States) {
+                foreach (var action in state.Actions) {
+                    if (IsFightPick(action)) {
+                        names.UnionWith(ToldValues.ObjectsStoredBy(action));
+                    }
+                }
+            }
+        }
+
+        Fought.Add(fsm, names);
+        return names;
+    }
+
+    /// <summary>
+    /// Whether an action is a pick of the creature to fight (see <see cref="FightPickActionType"/>,
+    /// <see cref="FoughtTag"/>).
+    /// </summary>
+    private static bool IsFightPick(FsmStateAction action) {
+        return action.GetType().Name == FightPickActionType ||
+               action is HutongGames.PlayMaker.Actions.FindClosest { withTag.Value: FoughtTag };
+    }
+
+    /// <summary>
+    /// Whether an object is a part of a creature that fights the room's creatures that picks the one to go for by a
+    /// state machine of its own and stands where that one is, like the cursor of the second sentinel, which the
+    /// sentinel goes after in all that it does: a look at it is a look at the creature fought (see
+    /// Entity.Action.FsmReader.LooksOnlyAtItsCreature).
+    /// </summary>
+    internal static bool StandsForFought(GameObject thing) {
+        return OwnCreatures.IsPart(thing) &&
+               thing.GetComponents<PlayMakerFSM>().Any(machine => FoughtBy(machine.Fsm).Count > 0);
+    }
+
+    /// <summary>
+    /// Whether an action of a state machine that keeps the creature it fights in the given variables (see
+    /// <see cref="FoughtBy"/>) picks that creature.
+    /// </summary>
+    private static bool PicksFought(FsmStateAction action, HashSet<string> fought) {
+        return fought.Count > 0 && IsFightPick(action);
+    }
+
+    /// <summary>
+    /// The words of other games for each creature that came out here at one of them, or that its wave or the room has
+    /// let out there and not here yet (see <see cref="ComesOutAsThere"/>), and for its parts, in the order they came,
+    /// taken once it is out and its state machines run.
+    /// </summary>
+    private readonly Dictionary<GameObject, List<(ClientPlayerData Player, CoopSaveUpdate Word)>> _wordsAsItComesOut =
+        new();
+
+    /// <summary>
+    /// The creatures that came out here at a word of another game (see <see cref="ComesOutAsThere"/>), each once in a
+    /// stay in the room: one that the room switches off again stays so.
+    /// </summary>
+    private readonly HashSet<GameObject> _broughtOut = [];
+
+    /// <summary>
+    /// The creatures that are gone from the room here without having died here, for the rest of a stay in it: those of
+    /// the kinds that come out as in another game that left it by themselves (see <see cref="NoteLeaving"/>), and those
+    /// that were taken away as another game told that they are dead or gone there (see <see cref="TellTakenAway"/>). A
+    /// word of another game does not bring them out, and a member who comes in is told that they are gone.
+    /// </summary>
+    private readonly HashSet<GameObject> _gone = [];
+
+    /// <summary>
+    /// Notes that a creature that comes out as in another game (see <see cref="ComesOutAsThere"/>) leaves the room, as
+    /// it goes into a state that switches it off, like the second sentinel, which leaps away once there is nothing left
+    /// to fight. Every game has it leave, and the word of its last step there, which comes about when it leaves here,
+    /// would bring it out once more. Not one that is not there at all by the save of this game's player, which switches
+    /// itself off as it starts, and which another game may have: the old ally in the third act, whom a member who came
+    /// in was told gone, for their whole stay (review of 8941c6d).
+    /// </summary>
+    private void NoteLeaving(Fsm fsm, FsmState state) {
+        var creature = fsm.GameObject;
+        if (OwnCreatures.ComesOutAsThere(creature) && Array.Exists(
+                state.Actions,
+                action => action is HutongGames.PlayMaker.Actions.ActivateGameObject {
+                              Enabled: true, activate.Value: false
+                          } leaves && fsm.GetOwnerDefaultTarget(leaves.gameObject) == creature
+            ) && fsm.ActiveState is { } left && !ChoosesByWhatPlayerHas(left)) {
+            _gone.Add(creature);
+        }
+    }
+
+    /// <summary>
+    /// How long, in seconds, the words of a state machine of a creature that is not out here yet are kept past a later
+    /// one of it (see <see cref="ComesOutAsThere"/>): one that comes out a moment after the scene host's goes through
+    /// all that it did there, and one that comes out long after it goes on from the last.
+    /// </summary>
+    private const float WordsKeptForComingOut = 2f;
+
+    /// <summary>
+    /// Switches on a creature that fights the room's creatures, or another that comes out so (see
+    /// EntityRegistryEntry.ComesOutAsThere), which is out in the game whose word came, where it is off while what it
+    /// stands in is on, once in a stay in the room, and tells whether it did or waits so. What has it come out reads
+    /// each player's own save or waits for each player's own touch: whether the player asked for its aid, where they
+    /// have been, whether they walked into the part of the room where it waits, whether they broke the cage that
+    /// holds it. One game would have it fight beside the players and another have it nowhere. The word, and those that
+    /// come after it, are taken once its state machines run (see <see cref="UpdateComingOut"/>): what the word of a
+    /// member who has just come in tells it does there would be lost otherwise, and a creature at the end of its fight
+    /// there sends no more of them (review of c3c6288: it stood unseen at its start).
+    ///
+    /// The words for a creature of a wave that has called it out there and not here yet wait too, until its wave does
+    /// here: let go of, as it was not out here, they left it without what the scene host's game had picked for it since
+    /// then, like where it flies in, and it waited for that at the pick in its entrance, until the next of them. So do
+    /// the words for one that something else of the room lets out, at a moment of its own in each game, and has not yet
+    /// here, like the pilgrim in a sack: it came out 0.2 s after the scene host's, whose attack had begun, lay in wait
+    /// for the first step of it, and went the other way at the one that it got, 11.6 apart (Luminary's log of 11-29,
+    /// 20:07:32.838). And so do the words for one that the room just let out here, whose state machines start in the
+    /// next frame and would start over what the word set them to, like the creatures of a part of the room that comes
+    /// out at the scene host's word (see CoopSave.RoomPicks), before the words of what they do there.
+    /// </summary>
+    private bool ComesOutAsThere(ClientPlayerData player, CoopSaveUpdate update, GameObject creature) {
+        // A part is of its creature also once the creature is gone (see OwnCreatures.Owning), like the corpse that a
+        // boss leaves, which lies on and is talked to after the fight: its words are then its own. The gone creature
+        // threw here, and the corpse's word of the side it turned to as it landed was lost, so that it lay and was
+        // talked to on the other side in the user's game (the user's log of 12-01, 20:36:06 and 21:28:16)
+        var owner = OwnCreatures.Owning(creature);
+        var whole = owner != null ? owner : creature;
+        if (_wordsAsItComesOut.TryGetValue(whole, out var words)) {
+            words.RemoveAll(
+                kept => kept.Word.FsmName == update.FsmName && kept.Word.ObjectPath == update.ObjectPath &&
+                        (update.FsmName.Length > 0 || kept.Word.PartCount == update.PartCount) &&
+                        Time.unscaledTime - kept.Word.CameAt > WordsKeptForComingOut
+            );
+            words.Add((player, update));
+            return true;
+        }
+
+        if (!creature.activeInHierarchy && ArenaCoop.WaitsForItsWave(whole) && !_deathsOwed.ContainsKey(whole)) {
+            Logger.Info(
+                $"[Own creatures] '{update.ObjectPath}' went to '{update.StateName}' in {player.Username}'s game, " +
+                "where its wave has called it out, and goes on as there once its wave does here"
+            );
+            _wordsAsItComesOut[whole] = [(player, update)];
+            return true;
+        }
+
+        if (IsStarting(whole) && !_deathsOwed.ContainsKey(whole)) {
+            _wordsAsItComesOut[whole] = [(player, update)];
+            return true;
+        }
+
+        if (HasNotRun(whole) && !OwnCreatures.ComesOutAsThere(whole) && !_deathsOwed.ContainsKey(whole)) {
+            Logger.Info(
+                $"[Own creatures] '{update.ObjectPath}' went to '{update.StateName}' in {player.Username}'s game, " +
+                "where the room has let it out, and goes on as there once the room does here"
+            );
+            _wordsAsItComesOut[whole] = [(player, update)];
+            return true;
+        }
+
+        // With the part of the room that it stands in, which a mark of this player's save alone keeps off here, like
+        // that of having met it there before
+        if (!_gone.Contains(creature) && OwnCreatures.ComesOutAsThere(creature) &&
+            creature.transform.parent is { } off && !off.gameObject.activeSelf) {
+            BringOutDespiteSave(off.gameObject);
+        }
+
+        // Nor one that died there, whose death waits here for it to come out (see UpdateDeathsOwed): the flea goes on
+        // through steps of its own after its health runs out, each of which the scene host's game tells, and one of
+        // them had a member who came in then bring it out only to have it taken away again (review of 3f3cad7)
+        if (creature.activeSelf || !OwnCreatures.ComesOutAsThere(creature) || _deathsOwed.ContainsKey(creature) ||
+            creature.transform.parent is { } stand && !stand.gameObject.activeInHierarchy ||
+            _gone.Contains(creature) || !_broughtOut.Add(creature)) {
+            return false;
+        }
+
+        Logger.Info(
+            $"[Own creatures] '{update.ObjectPath}' is out in {player.Username}'s game, in '{update.StateName}', and " +
+            "comes out here too, to go on as there once it runs"
+        );
+        // Its mark of having come out in this room, kept in each player's own save, switches it off again as it first
+        // runs (PersistentBoolItem: disableIfActivated, taken in Awake, then the save's value in Start): a player who
+        // had met it here before had it nowhere while it fought beside the others
+        foreach (var mark in creature.GetComponents<PersistentBoolItem>()) {
+            mark.disableIfActivated = false;
+        }
+
+        creature.SetActive(true);
+        _wordsAsItComesOut[creature] = [(player, update)];
+        return true;
+    }
+
+    /// <summary>
+    /// Switches on a part of the room that the tests of this player's save that it has switched off as the room
+    /// loaded, which would switch it off again (DeactivateIfPlayerdataTrue, DeactivateIfPlayerdataFalse); not one that
+    /// has none of them, which something else keeps off.
+    /// </summary>
+    private static void BringOutDespiteSave(GameObject part) {
+        var tests = part.GetComponents<MonoBehaviour>()
+            .Where(each => each is DeactivateIfPlayerdataTrue or DeactivateIfPlayerdataFalse).ToList();
+        if (tests.Count == 0) {
+            return;
+        }
+
+        foreach (var test in tests) {
+            test.enabled = false;
+        }
+
+        Logger.Info(
+            $"[Own creatures] '{ScenePath.Get(part.transform)}', which this player's save keeps off, comes out too"
+        );
+        part.SetActive(true);
+    }
+
+    /// <summary>
+    /// Whether a creature is out, with a state machine that has yet to start.
+    /// </summary>
+    private static bool IsStarting(GameObject creature) {
+        return creature.activeInHierarchy &&
+               creature.GetComponents<PlayMakerFSM>().Any(machine => machine.enabled && !machine.Fsm.Started);
+    }
+
+    /// <summary>
+    /// Whether a creature has not come out of where the room keeps it yet: off, with no state machine that ever ran.
+    /// </summary>
+    private static bool HasNotRun(GameObject creature) {
+        return !creature.activeInHierarchy &&
+               Array.TrueForAll(creature.GetComponents<PlayMakerFSM>(), machine => !machine.Fsm.Started);
+    }
+
+    /// <summary>
+    /// Lets go of the words for the creatures that are not out here yet, as this game runs the room now, in which they
+    /// come out by themselves: the last words of a game that had left long before were played over them (review of
+    /// 3ca6e9e).
+    /// </summary>
+    public void OnBecomeSceneHost() {
+        ForgetPartLooks(finishLocally: true);
+        ResetCreatureReplay();
+        TellEarlyComers();
+    }
+
+    /// <summary>
+    /// Takes the words that came for a creature that came out here at them, or that its wave or the room had not let
+    /// out here yet (see <see cref="ComesOutAsThere"/>), once it is out and its state machines run, or lets go of them
+    /// if the room switched it off again.
+    /// </summary>
+    private void UpdateComingOut() {
+        if (_wordsAsItComesOut.Count == 0) {
+            return;
+        }
+
+        foreach (var pair in _wordsAsItComesOut.ToList()) {
+            var creature = pair.Key;
+            if (creature != null &&
+                (ArenaCoop.WaitsForItsWave(creature) || HasNotRun(creature) || IsStarting(creature))) {
+                continue;
+            }
+
+            _wordsAsItComesOut.Remove(creature!);
+            if (creature == null || !creature.activeInHierarchy) {
+                Logger.Info("[Own creatures] A creature that came out here at another game's word is gone again");
+                continue;
+            }
+
+            foreach (var (player, word) in pair.Value) {
+                OnOwnCreature(player, word);
+            }
+        }
+    }
+}
