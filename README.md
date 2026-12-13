@@ -1,26 +1,135 @@
-# Jade SSMP Shared Save Co-op · Apple Silicon guest
+# Jade co-op for Silksong on Mac
 
-**Unofficial prerelease · v0.7.1 RC2**
+Use an **Apple Silicon Mac** to join a **Windows host running stock Jade v0.7.1** with **Steam Silksong 1.1.33339 (build 27278562)** on both computers.
 
-[Download the Mac ZIP, source and SHA-256 checksums](https://github.com/JJEERRRRYYXXUU/jade-ssmp-mac/releases/tag/v0.7.1-rc2). Use `JadeCoop-Mac-v0.7.1-rc2.zip` for setup. The Windows host needs the matching upstream release. Keep the source ZIP separate.
+## Mac downloads
 
-This unofficial port lets an Apple Silicon Mac use the Jade shared-save mod as a Steam guest. Your friend hosts on Windows with the [official unmodified Jade v0.7.1](https://github.com/JadeWithinInk/SSMP/releases/tag/v0.7.1). Both need Steam Silksong **1.1.33339, build and target 27278562**. Other Jade versions, including v0.7.2, are outside this build. No Mac hosting, public matchmaking support, Intel, Rosetta or other stores.
+**Save both ZIPs in Downloads.** You’ll use Terminal for setup. After that, click **Play** in Steam.
 
-The Mac download includes the patched plugin. It skips one Windows recovery call during startup. Combat, shared saves, version checks and the network protocol are unchanged. A background helper stages a temporary game copy and a separate co-op profile on each run. No Windows download on Mac, manual DLL patch, mod manager or recurring Terminal command.
+| Click to download | What to do with it |
+| --- | --- |
+| **[Download for Apple Silicon](https://github.com/JJEERRRRYYXXUU/jade-ssmp-mac/releases/download/v0.7.1-rc2/JadeCoop-Mac-v0.7.1-rc2.zip)** | `JadeCoop-Mac-v0.7.1-rc2.zip` is the Mac mod, already patched. **Unzip it after step 2.** |
+| **[Download BepInEx for macOS](https://github.com/BepInEx/BepInEx/releases/download/v5.4.23.6/BepInEx_macos_universal_5.4.23.6.zip)** | `BepInEx_macos_universal_5.4.23.6.zip` is the mod loader. It starts Jade with Silksong. **Leave it zipped.** |
 
-## What has been tested
+**[Start the one-time setup](#one-time-setup)** · [Download release checksums](https://github.com/JJEERRRRYYXXUU/jade-ssmp-mac/releases/download/v0.7.1-rc2/SHA256SUMS) · [Windows host instructions](#windows-host)
 
-The original RC2 runtime passed one real Steam Play launch into native ARM64 Jade, Steam initialization, the multiplayer menu, normal exit, uninstall and rollback. No co-op session or game progress was created in that check. An earlier supervised Mac guest used the same DLL with a Windows host. The Mac showed shared combat, and the guest reported progress resumed after reconnecting. That session exposed an earlier launcher log limit. The reader fix was tested offline. Paired gameplay and progress retention through this package, exact Windows health and phase agreement, and sustained reliability are still unverified.
+Skip GitHub’s **Source code (zip)** and the separate **Source** ZIP. They’re for developers and won’t install the mod.
 
-RC2 also passed 28 offline checks. Its revised Steam history check accepts a completed same-account cache evaluation after an explicitly disabled, clean exit. An unknown, conflicting or active Cloud state still stops setup or launch. This GitHub repack preserves all nine executable and script files byte for byte. It updates documentation, notices and manifests. The repack was checked offline without launching the game. See [exact file identities](BINARIES.md).
+> **Test version (v0.7.1 RC2).** We verified that the Mac reaches the multiplayer menu. A full session through this package is still unverified. Joining can overwrite co-op progress. Both players must use isolated, disposable saves.
 
-## Before setup
+## One-time setup
 
-- Use Apple Silicon running native macOS with a standard local user home, APFS, native Python 3.11 or newer with the standard library, and the system sandbox-exec tool. Keep that Python installation available after setup. Leave room for a temporary game copy and saved generations. The helper requires more than 3 GiB free on the scratch volume.
-- Use the Steam version of Silksong **1.1.33339**, build and target build **27278562**, in the default Steam library. Use one unambiguous local Steam profile for this title. A separate Windows host needs the [stock Jade v0.7.1 release](https://github.com/JadeWithinInk/SSMP/releases/tag/v0.7.1) on the same game build. Jade v0.7.2, Intel Macs, Rosetta and other storefronts are outside this candidate.
-- This assumes a previously used Steam installation, a synchronized local cache and a completed, clean previous exit with per-game Cloud disabled. After a client restart, RC2 also checks any subsequent cache initialization and evaluation for successful completion and the same Steam user. An evaluation alone cannot replace the previous disabled exit. The current Play click must provide a fresh disabled launch scan. A new account, rotated history, unresolved Cloud state or an updated game may block setup. Never edit Steam metadata or logs to make a check pass.
-- Close Silksong and leave Steam signed in. Back up the entire solo folder `~/Library/Application Support/unity.Team-Cherry.Silksong/` and any existing co-op profile to private storage outside Steam Cloud. Check that the backups are readable. Use disposable progress for testing. On a PC the usual solo folder is under `%USERPROFILE%\AppData\LocalLow\Team Cherry\Hollow Knight Silksong`. The host must independently protect all real saves and isolate the disposable profile. A free slot alone cannot isolate shared data.
-- Confirm the Library shows no pending transfer, error or conflict. In **Silksong → Properties → General**, record the existing options and Cloud switch. This candidate requires blank Launch Options. Leave existing options untouched if occupied. Turn off Steam Cloud for this game only before setup and verify it remains off. Keep it off while the option is installed. This also pauses solo Cloud backups. Both players need verified protection before joining. Steam can sync before the helper starts and after it exits. The helper cannot reverse an earlier sync.
+These steps are for the **Mac guest**. You need [Python 3.11 or newer for Mac](https://www.python.org/downloads/macos/), the program that runs setup and the background helper. Use the stable **macOS universal2 installer** if needed. Keep Python installed.
+
+### 1. Protect both players’ saves
+
+1. Close Silksong. Leave Steam signed in. Both players must [find and back up their saves](#save-folders-and-requirements) outside Steam Cloud, check that the backups open and protect all real progress.
+2. In Steam’s **Library**, right-click **Hollow Knight: Silksong** and choose **Properties → General**. Record the current settings. On the Mac, **Launch Options must be blank**. If there’s anything there, stop and leave it untouched. Don’t replace a working launcher.
+3. On **both** computers, wait for sync to finish. Stop on errors, pending transfers or conflicts. Turn off **Steam Cloud for Silksong only** and verify it stays off. This pauses solo Cloud backups too. Keep it off while the co-op option is installed.
+4. The Mac also needs a clean game exit with Cloud already off. Check [Steam Cloud requirements](#steam-cloud-checks) and [network privacy](#network-and-privacy) before continuing.
+
+### 2. Check the Mac ZIP
+
+Press **⌘ Space**, type **Terminal** and press Return. Paste this whole line and press Return. It checks the ZIP against the [published checksum](https://github.com/JJEERRRRYYXXUU/jade-ssmp-mac/releases/download/v0.7.1-rc2/SHA256SUMS).
+
+```sh
+cd "$HOME/Downloads" && echo "ad63a9d8dfdb4d32f26609ec129d2ab39218b71a25b2cbe5f79dee89e6f5fdda  JadeCoop-Mac-v0.7.1-rc2.zip" | shasum -a 256 -c -
+```
+
+Continue only if you see `JadeCoop-Mac-v0.7.1-rc2.zip: OK`.
+
+### 3. Run setup
+
+1. In **Finder → Downloads**, double-click **JadeCoop-Mac-v0.7.1-rc2.zip**. Open the new folder and find `Setup.py`. Keep BepInEx zipped in Downloads.
+2. In Terminal, type `cd` followed by a space. In Finder, go back one level (⌘ ↑). Drag the **folder containing Setup.py** into Terminal and press Return.
+3. Paste the command below and press Return. Setup checks the BepInEx ZIP automatically.
+
+```sh
+python3 -I -B -S Setup.py "$HOME/Downloads/BepInEx_macos_universal_5.4.23.6.zip"
+```
+
+### 4. Connect Steam’s Play button
+
+**Success means Terminal prints one line ending in `%command%`.** Copy and save the entire line, including the quotation marks. If you see `Setup stopped` or no line appears, [stop here](#quick-help). Leave Launch Options blank.
+
+In **Steam → Library**, right-click **Hollow Knight: Silksong** and choose **Properties → General**. Paste the printed line into the blank **Launch Options** field. Paste only the output, never the Python command. Close and reopen Properties to verify the exact line and Cloud off.
+
+### 5. Test the menu before joining
+
+Click **Play → Start Multiplayer**. Back out and quit normally. **Don’t select a save, host or join on this run.** If the ordinary game opens, quit without choosing a save.
+
+Wait for **Play** to return. [Verify the first run](#verify-the-first-run), check your solo files are unchanged and confirm Cloud is still off with no pending sync, error or conflict. Stop if any check fails.
+
+## Windows host
+
+Your friend uses [official Windows Jade v0.7.1](https://github.com/JadeWithinInk/SSMP/releases/tag/v0.7.1) and its **silksong-coop-mod-0.7.1.zip** on the same Steam game build. Follow the Windows release instructions. The two Mac files above are only for the guest.
+
+The host must also back up all progress, isolate disposable saves from real saves and confirm Cloud is off with no pending sync or conflict. **A spare slot alone is insufficient.** Once both setups are verified, host a private Steam session and invite the Mac guest.
+
+## Every time you play
+
+1. Check Silksong Cloud is still off and both players’ saves are protected.
+2. On the Mac, click **Steam → Library → Silksong → Play**, then **Start Multiplayer**. No Terminal or separate launcher window is needed.
+3. Check the [direct connection setting](#network-and-privacy) before accepting your friend’s Steam invitation. Only accept from inside the menu. Never use an invite to launch a closed game. Only join a trusted host.
+
+Quit normally and let Steam finish. Don’t host on the Mac. Hosting, an early invitation or changes to protected files or Steam settings can end the run.
+
+## Quick help
+
+- **Which ZIP?** [Get both Mac files](#mac-downloads). Unzip only Jade after the check. If your browser unpacked BepInEx, download the original ZIP again and keep it compressed. Don’t re-zip the folder.
+- **Setup stopped?** Leave Launch Options blank. Check the exact filenames, [Python and save requirements](#save-folders-and-requirements) and [Cloud history](#steam-cloud-checks). Don’t change macOS security or edit Steam logs to force setup.
+- **Back to solo?** Quit completely, then [clear only Silksong’s Launch Options](#switch-back-to-solo-or-uninstall). Keep your co-op folder.
+
+## Verify the first run
+
+In Finder, press **Shift + Command + G**, paste `~/Library/Application Support/JadeCoopRC2/` and press Return. Select `last-run.json` and press Space. Check that its `utc` timestamp is for the run you just finished. All these values must match.
+
+| Look for | Expected value |
+| --- | --- |
+| `status` and `cpu` | `clean-exit` and `arm64` |
+| `jade` and `inits` | Both `1` |
+| `returncode` | `0` |
+| `menu`, `guard`, `parked`, `unity_save_folder`, `steam_success`, `scratch_removed` | All `true` |
+| `session` and `hosting` | Both `false` |
+
+If the file is missing, old or shows a failed check, **stop before joining**. A missing or incorrect Launch Option can open the ordinary game. A successful run record cannot confirm Steam’s Cloud status after exit. Check Steam separately.
+
+## Save folders and requirements
+
+Use **Finder → Go → Go to Folder** (⇧⌘G) for Mac paths. If you haven’t used RC2 yet, its folder won’t exist. Copy the entire folders to private backup storage outside Cloud paths.
+
+| Location | Folder |
+| --- | --- |
+| Mac solo saves | `~/Library/Application Support/unity.Team-Cherry.Silksong/` |
+| Mac RC2 co-op data, including recovery records | `~/Library/Application Support/JadeCoopRC2/` |
+| Windows host’s usual solo saves | `%USERPROFILE%\AppData\LocalLow\Team Cherry\Hollow Knight Silksong` |
+
+Back up any other co-op profiles too. The helper installs under `~/Applications/JadeCoopRC2/` and uses `Coop/` inside the RC2 data folder. A new setup starts empty. It imports no solo or prototype progress. A reinstall can reuse the same Steam account’s intact RC2 store.
+
+- The Mac needs a standard local home on APFS, the system `sandbox-exec` tool, native ARM64 Python 3.11+ with its standard library, the default Steam library and one identifiable local Steam profile for Silksong. Leave more than 3 GiB free on the temporary storage volume, plus room for the game copy and saved generations.
+- Check **Apple menu → About This Mac** for an Apple chip. To check Python before setup, run `python3 -I -B -S -c 'import sys, os; print(sys.version.split()[0], os.uname().machine)'` in Terminal. Look for version 3.11 or newer and `arm64`.
+- The installed and target Steam build must both be `27278562`. The Windows host needs unmodified Jade v0.7.1. Mac hosting, public matchmaking, Intel Macs, Rosetta, other stores and Jade v0.7.2 are unsupported.
+- Run setup as your normal Mac user. Leave the regular game and Cogfly alone. Keep the extracted `Helper` folder free of extra files. Don’t edit installed files or notices. If a macOS security prompt blocks setup, stop. Never weaken macOS security.
+
+## Steam Cloud checks
+
+Steam can sync before the helper starts and after it exits. The helper cannot undo an earlier sync. Turning the switch off alone is insufficient.
+
+Setup needs a synchronized local Steam cache and a record of a clean exit with Silksong Cloud disabled. If Steam checked its cache again after that exit, the check must have finished for the same account. It cannot replace that exit. Each time you click Play, the helper checks again that Cloud is off.
+
+A new account, missing Steam history, a game update, an incomplete check or a pending sync can block setup. If the required history is missing, leave Launch Options blank. Restarting Steam alone won’t create a game exit record. If Steam cannot confirm a safe state, stop. Never edit Steam logs or settings files to force a pass. Don’t choose a Cloud conflict winner by guesswork.
+
+## If play ends unexpectedly
+
+Each clean exit can save a new copy of your progress. Keep backups and check free space. After a crash, a missing save slot or a failed check, your latest progress may be in recovery files. Keep the whole co-op data folder. A recovery text file may only point to temporary data. Don’t rely on it as a backup, merge saves or edit the file that selects the current save.
+
+## Switch back to solo or uninstall
+
+1. With both game and helper closed and Play available, clear **only Silksong's Launch Options** and verify it is blank. This restores the original entry. Keep the dedicated co-op folder for later. To uninstall, move only `~/Applications/JadeCoopRC2/` to the Trash after clearing the option. Never remove the normal game or Cogfly.
+2. Keep the separate `JadeCoopRC2` Application Support folder and back it up privately. It holds the account binding, save generations, receipts and any recovery records. Removing it discards co-op progress. An interrupted installation can leave this folder behind. If incomplete, preserve it for inspection.
+3. Restore the prior Cloud setting only when the game and helper have exited, the normal solo folder is verified intact, test data is outside all Cloud paths, scratch cleanup is confirmed and no sync or conflict is pending. If uncertain, leave Cloud off. Do not pick a conflict winner by guesswork.
+
+To return to co-op while the helper is installed, first repeat the Cloud, backup and profile checks with the game closed. Restore only the exact line setup printed into a blank Launch Options field. An existing helper blocks a second setup. A helper-only uninstall followed by a fresh setup with blank options can reuse that account’s intact RC2 store. It does not reset progress.
 
 ## Network and privacy
 
@@ -31,33 +140,17 @@ This is an online mod. These disclosures come from source review. Cloud off cont
 - A host can receive your player name, a persistent mod authentication key and addon information. Peers can receive a derived identifier. Participants exchange gameplay, chat and shared progress. Only join people you trust. Keep settings, logs, receipts and backups private.
 - The optional upstream GitHub report dialog includes diagnostics by default. Opening a draft can send versions, scene and connection details to GitHub before posting. Turn off attached diagnostics before opening or skip it entirely. Avoid exporting diagnostics into the working profile, which can block save commits. For Mac issues, share only a redacted description with the Mac maintainer.
 
-## Install once
+## What has been tested
 
-1. Manually download the Mac binary ZIP, verify its SHA-256 against `SHA256SUMS` on the release page with `shasum -a 256 JadeCoop-Mac-v0.7.1-rc2.zip`, then extract it into a new local folder. The separate source download is for review. From [BepInEx 5.4.23.6](https://github.com/BepInEx/BepInEx/releases/tag/v5.4.23.6), save **BepInEx_macos_universal_5.4.23.6.zip** in Downloads. Leave it zipped. Do not put files in the game or Cogfly.
-2. In Terminal, type `cd` and a space, drag in the extracted folder containing Setup.py and press Return. Run this once as your normal user.
+The original RC2 runtime passed one real Steam Play launch into native ARM64 Jade, Steam initialization, the multiplayer menu, normal exit, uninstall and rollback. No co-op session or game progress was created in that check. An earlier supervised Mac guest used the same DLL with a Windows host. The Mac showed shared combat, and the guest reported progress resumed after reconnecting. That session exposed an earlier launcher log limit. The reader fix was tested offline. Paired gameplay and progress retention through this package, exact Windows health and phase agreement, and sustained reliability are still unverified.
 
-   `python3 -I -B -S Setup.py "$HOME/Downloads/BepInEx_macos_universal_5.4.23.6.zip"`
+RC2 also passed 28 offline checks. Its revised Steam history check accepts a completed same-account cache evaluation after an explicitly disabled, clean exit. An unknown, conflicting or active Cloud state still stops setup or launch. This GitHub repack preserves all nine executable and script files byte for byte. It updates documentation, notices and manifests. The repack was checked offline without launching the game. See [exact file identities](BINARIES.md).
 
-3. Only if setup succeeds, paste its printed line into **Silksong → Properties → General → Launch Options**. Include the quotes and `%command%`. Reopen Properties to verify the line and Cloud off. The helper installs under `~/Applications/JadeCoopRC2/`. New co-op data lives under `~/Library/Application Support/JadeCoopRC2/Coop/`. Fresh setup starts empty. No solo or prototype progress is imported. An intact RC2 store for this account is reused after a helper-only uninstall. Keep the extracted Helper directory free of extra files and never edit the installed helper or notices.
-4. Click **Play** in the Steam Library, check **Start Multiplayer**, back out and quit normally. Once Play returns, verify a fresh `~/Library/Application Support/JadeCoopRC2/last-run.json` shows `status=clean-exit`, `cpu=arm64`, `jade=1`, `inits=1`, `returncode=0`, true for `menu`, `guard`, `parked`, `unity_save_folder`, `steam_success` and `scratch_removed`, and false for `session` and `hosting`. Check the solo folder stayed intact and no Cloud error appeared. If the ordinary game opens, quit without selecting a save. A missing or mistyped option can bypass the helper.
+## Source and build details
 
-Keep the exact setup line for subsequent use. The first startup check is menu-only. No invite, host action or save selection is needed. A successful receipt is only one check. Verify Steam’s Cloud status separately after exit. If setup stops, leave the regular install alone. Never change security settings to force a launch.
+**For developers only.** [Download the matching source ZIP](https://github.com/JJEERRRRYYXXUU/jade-ssmp-mac/releases/download/v0.7.1-rc2/JadeCoop-Mac-v0.7.1-rc2-Source.zip) or read the [build and verification guide](SOURCE-STATUS.md). For the packaged files, use the [release checksums](https://github.com/JJEERRRRYYXXUU/jade-ssmp-mac/releases/download/v0.7.1-rc2/SHA256SUMS). The repository’s own `SHA256SUMS` describes the original tagged source files. This player guide has changed since the tag.
 
-## Everyday use after qualification
-
-After both players verify their setup, use Steam **Play** and open **Start Multiplayer** before accepting a trusted Windows host’s private invitation. Avoid invites that launch a closed game. Read the direct connection setting above first. Hosting, an early invitation, changes to protected files or Steam settings can end a run. Do not attempt to host.
-
-Quit normally and let Steam finish. A clean exit can commit changes to a new save generation. Retain backups and check free space. A crash, missing prior slot or failed safety check can leave recovery files and prevent progress from becoming current. If startup stops, inspect the latest receipt if available. A stale receipt cannot confirm this run. A recovery text file may point to temporary data. It is not a backup. Do not merge saves or edit the profile pointer.
-
-No Terminal or separate launcher window is needed for daily Play. Steam, the helper and the configured Python interpreter are still required. Do not edit the installed Markdown files or add files under Helper, including Finder metadata. The launcher checks the installation each time.
-
-## Switch back to solo or uninstall
-
-1. With both game and helper closed and Play available, clear **only Silksong's Launch Options** and verify it is blank. This restores the original entry. Keep the dedicated co-op folder for later. To uninstall, move only `~/Applications/JadeCoopRC2/` to the Trash after clearing the option. Never remove the normal game or Cogfly.
-2. Keep the separate `JadeCoopRC2` Application Support folder and back it up privately. It holds the account binding, save generations, receipts and any recovery records. Removing it discards co-op progress. An interrupted installation can leave this folder behind. If incomplete, preserve it for inspection.
-3. Restore the prior Cloud setting only when the game and helper have exited, the normal solo folder is verified intact, test data is outside all Cloud paths, scratch cleanup is confirmed and no sync or conflict is pending. If uncertain, leave Cloud off. Do not pick a conflict winner by guesswork.
-
-To return to co-op while the helper is installed, first repeat the Cloud, backup and profile checks with the game closed. Restore only the exact line setup printed into a blank Launch Options field. An existing helper blocks a second setup. A helper-only uninstall followed by a fresh setup with blank options can reuse that account’s intact RC2 store. It does not reset progress.
+The Mac plugin skips one Windows recovery call at startup. Combat, shared-save behavior, version checks and the network protocol are unchanged. The background helper stages a temporary game copy and a separate co-op profile on each run.
 
 ## Credits and licenses
 
